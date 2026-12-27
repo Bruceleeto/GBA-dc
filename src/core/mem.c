@@ -224,6 +224,10 @@ static u32 other_read(u32 a, unsigned size)
 
 	switch (a >> 24) {
 	case 0:
+		if (a < 0x4000 && g.booting) {
+			v = LD32(bios_rom + (a & ~3u));
+			break;
+		}
 		if (a < 0x4000) {
 			v = g.r[15] < 0x4000 && a < sizeof(g.bios) ? g.bios[a / 4] : g.bios_bus;
 			break;
@@ -273,7 +277,10 @@ READ(rd32, 4, LD32)
 u32 fetch16(u32 a)
 {
 	switch (a >> 24) {
-	case 0: return a < sizeof(g.bios) ? LD16((u8 *)g.bios + a) : 0;
+	case 0:
+		if (g.booting)
+			return a < 0x4000 ? LD16(bios_rom + a) : 0;
+		return a < sizeof(g.bios) ? LD16((u8 *)g.bios + a) : 0;
 	case 2: return LD16(g.ewram + (a & 0x3fffe));
 	case 3: return LD16(g.iwram + (a & 0x7ffe));
 	case 5: return LD16((u8 *)g.pal + (a & 0x3fe));

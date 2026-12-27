@@ -31,7 +31,7 @@ extern int ui_size;			/* how big a game is outside the menu */
 enum { UI_SIZES = 3 };
 enum { SKIP_OFF, SKIP_AUTO, SKIP_1, SKIP_2, UI_SKIPS };
 extern int ui_skip;			/* pictures not drawn, to keep a slow game at its speed */
-enum { OPT_SIZE, OPT_SKIP, UI_OPTIONS };
+enum { OPT_SIZE, OPT_SKIP, OPT_LOGO, UI_OPTIONS };
 
 int ui_start(void);
 void ui_frame(const struct ui *u);	/* draws a whole frame, the stopped game in its window */

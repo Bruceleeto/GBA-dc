@@ -7,9 +7,13 @@
 /roms/
 *.gba
 *.sav
+/disc/roms/*
+/disc/bios/*
+!/disc/*/.gitkeep
+gba_bios.bin
 
 # Build output
 /build/
 *.o
 *.elf
-/local.mk
+*.cdi

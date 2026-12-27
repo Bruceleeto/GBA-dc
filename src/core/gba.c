@@ -201,7 +201,15 @@ void gba_reset(void)
 	g.r[13] = 0x03007f00;
 	g.video_at = g.video_wake = HBLANK_AT;
 	g.timers_changed = 1;
-	cpu_jump(0x08000000);
+	if (bios_boots()) {
+		g.booting = 1;
+		g.mode = MODE_SVC;
+		g.irq_off = g.fiq_off = 1;
+		g.bank[2][0] = g.bank[3][0] = g.r[13] = 0;
+		IO(POSTFLG) = IO(SOUNDBIAS) = IO(RCNT) = 0;
+		IO(DISPCNT) = 0x80;
+	}
+	cpu_jump(g.booting ? 0 : 0x08000000);
 	g.left = 0;
 	g.deadline = 0;
 	g.check = 0;

@@ -1001,7 +1001,7 @@ static void set_known(unsigned r, u32 v)
 }
 
 /* A BIOS call, unless it goes somewhere else afterwards or waits there: SoftReset, IntrWait */
-static bool stays(unsigned n) { return n && n != 4 && n != 5; }
+static bool stays(unsigned n) { return !g.booting && n && n != 4 && n != 5; }
 static void swi(u32 pc, u32 next)
 {
 	if (pend > 128)
@@ -1245,7 +1245,8 @@ static bool load_fixed(unsigned how, unsigned rd, u32 a)
 	if (a & (size[how] - 1))
 		return false;
 	known &= ~(1u << rd);
-	if (a >> 24 >= 8 && a >> 24 < (rom.save_type == SAVE_EEPROM ? 13 : 14) && (a & 0x1ffffff) < rom.size) {
+	if ((a >> 24 >= 8 && a >> 24 < (rom.save_type == SAVE_EEPROM ? 13 : 14) && (a & 0x1ffffff) < rom.size) ||
+	    (g.booting && a < 0x4000)) {
 		v = size[how] == 4 ? rd32(a) : size[how] == 2 ? rd16(a) : rd8(a);
 		if (how == 3)
 			v = (s8)v;
@@ -3144,11 +3145,13 @@ static void make_runtime(void)
 
 /* ---- running ---- */
 
+static bool boot_code;		/* what is compiled is from when a real BIOS was running */
+
 static bool compiles(u32 key)
 {
 	u32 r = key >> 24;
 
-	return (r == 2 || r == 3 || (r >= 8 && r < 14));
+	return r == 2 || r == 3 || (g.booting ? r == 0 && key : r >= 8 && r < 14);	/* 0 is an empty slot */
 }
 
 /* Something asked to go straight to key from now on */
@@ -3179,6 +3182,8 @@ static void jit_run(void)
 	for (;;) {
 		u32 key = g.pc | g.thumb, code;
 
+		if (boot_code != g.booting)
+			jit_start();
 		if (!compiles(key)) {
 			if (!cpu_bios_irq()) {
 				jit_counts.stepped++;
@@ -3214,6 +3219,10 @@ static void jit_run(void)
 				g.pc &= ~3u;
 			key = g.pc;
 			g.left -= jump_cost(key);
+			if (g.booting && key >> 24 >= 8) {	/* the game: compiled code didn't notice */
+				bios_done();
+				break;
+			}
 			if (compiles(key) && !cpu_due()) {
 				h = &hash[key >> 1 & (HASH - 1)];
 				h->code = find(key);
@@ -3248,6 +3257,7 @@ void jit_start(void)
 	memset(wtab, 0, sizeof(wtab));
 	memset(rewrites, 0, sizeof(rewrites));
 	times = 0;
+	boot_code = g.booting;
 	for (u32 i = 0; i < 256; i++) {
 		u32 r = i >> 4, p = i & 31;
 		struct region *e = &rtab[i];

@@ -42,8 +42,10 @@ static void tidy(char *name, size_t len, const char *file, bool brackets)
 	snprintf(name, len, "%.*s", (int)len - 1, s);
 }
 
-static void look_in(const char *dir)
+/* And in its roms/. Only if that shows up: dc-tool crashes when asked to open a folder that isn't there */
+static void look_in(const char *dir, bool deeper)
 {
+	char roms[16] = "";
 	file_t d = fs_open(dir, O_RDONLY | O_DIR);
 	const dirent_t *e;
 
@@ -53,6 +55,8 @@ static void look_in(const char *dir)
 		size_t n = strlen(e->name);
 		struct game *more, *it;
 
+		if (deeper && !strcasecmp(e->name, "roms"))
+			snprintf(roms, sizeof(roms), "%s/%.4s", dir, e->name);
 		if (n < 5 || strcasecmp(e->name + n - 4, ".gba") || *e->name == '.' ||
 		    n + strlen(dir) + 2 > sizeof(it->path))
 			continue;
@@ -67,6 +71,8 @@ static void look_in(const char *dir)
 		it->size = e->size > 0 ? e->size : 0;
 	}
 	fs_close(d);
+	if (*roms)
+		look_in(roms, false);
 }
 
 static int by_name(const void *a, const void *b)
@@ -77,12 +83,33 @@ static int by_name(const void *a, const void *b)
 	return d ? d : strcasecmp(x->path, y->path);
 }
 
+/* A real BIOS is only for its logo, so games do without */
+static void find_bios(void)
+{
+	static const char *const places[] = { "/pc/bios", "/pc", "/cd/bios", "/cd" };
+	static u8 real[0x4000] __attribute__((aligned(32)));
+	char path[32];
+
+	for (unsigned i = 0; i < sizeof(places) / sizeof(*places) && !bios_rom; i++) {
+		file_t f;
+
+		snprintf(path, sizeof(path), "%s/gba_bios.bin", places[i]);
+		if ((f = fs_open(path, O_RDONLY)) == FILEHND_INVALID)
+			continue;
+		if (fs_total(f) == sizeof(real) && fs_read(f, real, sizeof(real)) == sizeof(real))
+			bios_rom = real;
+		fs_close(f);
+		printf("bios: %s%s\n", path, bios_rom ? "" : " isn't one");
+	}
+}
+
 int menu_start(u32 most)
 {
 	bool twin = false;
 
-	look_in("/pc");
-	look_in("/cd");
+	find_bios();
+	look_in("/pc", true);
+	look_in("/cd", true);
 	if (ui.count)
 		qsort(games, ui.count, sizeof(*games), by_name);
 	/* Two of the same name: those keep their brackets */
@@ -95,7 +122,7 @@ int menu_start(u32 most)
 	}
 	ui.games = games;
 	if (!ui.count)
-		ui.message = "No games in /pc or /cd";
+		ui.message = "No games found";
 	printf("menu: %d games\n", ui.count);
 	return rom_memory(most);
 }
@@ -242,6 +269,8 @@ static void change(int by)
 {
 	if (ui.option == OPT_SIZE)
 		ui_size = (ui_size + UI_SIZES + by) % UI_SIZES;
+	else if (ui.option == OPT_LOGO)
+		bios_logo = !bios_logo && bios_rom;
 	else
 		ui_skip = (ui_skip + UI_SKIPS + by) % UI_SKIPS;
 }
@@ -276,7 +305,7 @@ bool menu(void)
 		ui.options = ease(o / 10.0f);
 		if (opts && !(keys & K_X && held & K_R)) {
 			if (keys & (K_UP | K_DOWN))
-				ui.option = (ui.option + 1) % UI_OPTIONS;
+				ui.option = (ui.option + (keys & K_UP ? UI_OPTIONS - 1 : 1)) % UI_OPTIONS;
 			if (keys & (K_LEFT | K_RIGHT | K_A))
 				change(keys & K_LEFT ? -1 : 1);
 			keys = 0;

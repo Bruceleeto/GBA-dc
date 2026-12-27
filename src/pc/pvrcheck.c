@@ -104,7 +104,7 @@ int check_ui(const char *gfx, const char *out, float open, int loading)
 	ui.note = getenv("UI_NOTE");
 	ui_size = getenv("UI_SIZE") ? atoi(getenv("UI_SIZE")) : 0;
 	ui_skip = getenv("UI_SKIP") ? atoi(getenv("UI_SKIP")) : 0;
-	ui.option = ui_skip > 0;
+	ui.option = getenv("UI_OPTION") ? atoi(getenv("UI_OPTION")) : ui_skip > 0;
 	if (ui_start() || (game && check_shot(gfx, out)))
 		return 1;
 	check_wanted = true;

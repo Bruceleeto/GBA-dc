@@ -435,20 +435,22 @@ static void controls(float in)
 static void options(float in)
 {
 	static const char *const skips[UI_SKIPS] = { "Off", "Automatic", "1 of 2", "2 of 3" };
+	static const char *const logos[3] = { "Off", "On", "No BIOS" };
 	static const char *const what[UI_OPTIONS][4] = {
 		{ "Twice the size, every pixel the same", "The whole TV, 4:3", "The whole TV, 4:3, edges softened" },
 		{ "Draw every frame. A slow game slows down", "Leave out pictures only when a game falls behind",
 		  "Draw every second frame", "Draw every third frame" },
+		{ "Games start at once", "Games start with the GBA's own logo", "The logo needs a gba_bios.bin beside the games" },
 	};
-	const int now[UI_OPTIONS] = { ui_size, ui_skip };
-	float x = 120, y = 150 + (1 - in) * 30, w = 400, all = fade;
+	const int now[UI_OPTIONS] = { ui_size, ui_skip, !bios_rom ? 2 : bios_logo };
+	float x = 120, y = 132 + (1 - in) * 30, w = 400, all = fade;
 
 	fade *= in;
 	use(&over_hdr);
-	glass(x, y, w, 176, 14, 0x54449f, 0x231a58, 0.98f);
+	glass(x, y, w, 212, 14, 0x54449f, 0x231a58, 0.98f);
 	text(BODY, x + 20, y + 30, 0xffb05c, 1, "Options");
 	for (int i = 0; i < UI_OPTIONS; i++) {
-		const char *v = i == OPT_SIZE ? ui_sizes[ui_size].name : skips[ui_skip];
+		const char *v = i == OPT_SIZE ? ui_sizes[ui_size].name : i == OPT_SKIP ? skips[ui_skip] : logos[now[i]];
 		float ry = y + 48 + i * 36, mid = x + 285;
 
 		if (i == u->option) {
@@ -460,10 +462,10 @@ static void options(float in)
 			vertex(x + 195, ry + 21, 456, 200, col(0xffffff, 1), true);
 			triangle(x + 375, ry + 15, 6, col(0xffffff, 1));
 		}
-		text(BODY, x + 22, ry + 21, i == u->option ? 0xffffff : PALE, 1, i == OPT_SIZE ? "Screen" : "Frame skip");
+		text(BODY, x + 22, ry + 21, i == u->option ? 0xffffff : PALE, 1, i == OPT_SIZE ? "Screen" : i == OPT_SKIP ? "Frame skip" : "GBA logo");
 		text(BODY, mid - text_width(BODY, v) / 2, ry + 21, i == u->option ? 0xffffff : PALE, 1, v);
 	}
-	text(SMALL, x + 22, y + 148, DIM, 1, what[u->option][now[u->option]]);
+	text(SMALL, x + 22, y + 184, DIM, 1, what[u->option][now[u->option]]);
 	fade = all;
 }
 

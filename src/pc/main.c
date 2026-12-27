@@ -183,6 +183,13 @@ int main(int argc, char **argv)
 #ifdef PVRCHECK
 	check_start();
 #endif
+	if (getenv("BIOS") && (f = fopen(getenv("BIOS"), "rb"))) {	/* a real one, for its start-up */
+		static u8 real[0x4000];
+
+		if (fread(real, 1, sizeof(real), f) == sizeof(real))
+			bios_rom = real;
+		fclose(f);
+	}
 	gba_reset();
 #ifdef JITCHECK
 	jitcheck_start();

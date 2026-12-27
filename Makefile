@@ -1,8 +1,8 @@
 # Dreamcast:  source environ.sh, then   make [ROM=Mario] [ROM_FRAMES=n]
+#             make cdi: build/gba-dc.cdi, a disc with what is in disc/roms and disc/bios
 # This PC:    make pc | stats | jitcheck | pvrcheck
 
 BUILD := build
--include local.mk
 
 all: $(BUILD)/gba.elf
 
@@ -28,6 +28,9 @@ $(BUILD)/options: FORCE
 
 $(BUILD)/gba.elf: $(OBJ)
 	$(KOS_CC) $(LDFLAGS) $(KOS_START) -o $@ $(OBJ) -lz $(KOS_LIBS)
+
+cdi: $(BUILD)/gba.elf
+	mkdcdisc -e $< -D disc -n GBA-dc -N -o $(BUILD)/gba-dc.cdi
 
 $(BUILD)/%.o: %.c Makefile
 	@mkdir -p $(@D)
@@ -61,7 +64,8 @@ $(BUILD)/gba-jit: $(PC_NEEDS) src/jit/jit.c
 	@mkdir -p $(@D)
 	$(PC_CC) $(M32) -DJITCHECK -DSTEP_HOOK -o $@ $(PC_SRC) src/jit/jit.c -lz -lm
 
-# Needs libpvr, a software PVR: put GPU_PVR = its folder in local.mk. Its KOS layer is GPL, so testing only
+# Needs libpvr, a software PVR. Its KOS layer is GPL, so testing only
+GPU_PVR   ?= ../DMS-Engine/host/third_party/gpu_pvr
 PVR_OBJ   := $(patsubst %,$(BUILD)/gpu_pvr/%.o,kos_pvr.cpp kos_prim.c kos_mem_core.c \
 	     libpvr/pvr.cpp libpvr/ta.cpp libpvr/core.cpp libpvr/texture.cpp) $(BUILD)/gpu_pvr/nogl.o
 PVR_FLAGS := $(M32) -O2 -w -DGPU_PVR_VRAM_MB=8 -I$(GPU_PVR)
@@ -88,4 +92,4 @@ clean:	# not build/pc, where the ROMs are
 	rm -rf $(BUILD)/src $(BUILD)/gba.elf $(BUILD)/gba.map $(BUILD)/options
 
 FORCE:
-.PHONY: all pc stats jitcheck pvrcheck clean FORCE
+.PHONY: all cdi pc stats jitcheck pvrcheck clean FORCE

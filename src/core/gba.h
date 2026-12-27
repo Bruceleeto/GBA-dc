@@ -94,6 +94,7 @@ struct gba {
 	u32 dma_bus, bios_bus;
 	bool in_dma;
 	u32 wait_pc;		/* IntrWait in progress at this SWI, or 0 */
+	u8 booting;		/* a real BIOS is running, up to its jump into the game */
 
 	u16 io[0x200];
 	u32 bios[0x200 / 4];
@@ -156,6 +157,7 @@ u32 cpu_cpsr(void);
 u32 cpu_mrs(u32 op);
 void cpu_msr(u32 op, u32 v);	/* the instruction, and what it writes */
 void cpu_irq(void);
+void cpu_swi(void);		/* into a real BIOS */
 bool cpu_bios_irq(void);	/* the BIOS's way in or out of an interrupt, all at once. False: not there */
 
 /* mem.c. Addresses are aligned down; reads zero-extend, never rotate */
@@ -206,6 +208,10 @@ void sound_noise(bool brief, s8 *out, unsigned n);
 
 /* bios.c */
 void bios_init(void);
+extern const u8 *bios_rom;	/* the 16 KB of a real one, or NULL. Only its start-up is run: the calls stay ours */
+extern bool bios_logo;		/* and only if this is set, when a game is reset */
+bool bios_boots(void);		/* it can: it stops at a cartridge without the right header */
+void bios_done(void);
 void bios_swi(unsigned n, u32 swi_pc);
 
 /* Who draws a line: the software renderer unless told otherwise. A renderer that caches

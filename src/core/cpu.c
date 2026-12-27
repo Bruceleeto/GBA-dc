@@ -81,6 +81,8 @@ void cpu_jump(u32 addr)
 	g.pc = addr & (g.thumb ? ~1u : ~3u);
 	g.left -= g.cost_n[g.thumb][addr >> 24 & 15] + g.cost_s[g.thumb][addr >> 24 & 15];
 	g.edge = 1;
+	if (g.booting && addr >> 24 >= 8)
+		bios_done();
 }
 
 /* To a fixed address: going forward is no edge */
@@ -112,6 +114,12 @@ void cpu_irq(void)
 {
 	flags_hook();
 	enter(MODE_IRQ, g.pc + 4, 0x18);
+}
+
+void cpu_swi(void)
+{
+	flags_hook();
+	enter(MODE_SVC, g.pc, 0x08);
 }
 
 static bool cond(u32 c)

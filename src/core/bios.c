@@ -6,6 +6,7 @@
 
 #define R g.r
 #define IRQ_FLAGS 0x03007ff8
+#define LOGO 0x9e1e78ba	/* FNV-1a of the header's logo */
 
 static s16 sine[256];
 
@@ -26,6 +27,33 @@ void bios_init(void)
 	g.bios_bus = 0xe129f000;
 	for (int i = 0; i < 256; i++)
 		sine[i] = (s16)(sin(i * 3.14159265358979323846 / 128) * 16384);
+}
+
+/* ---- a real one's start-up ---- */
+
+const u8 *bios_rom;
+bool bios_logo = true;
+
+bool bios_boots(void)
+{
+	const u8 *h = rom_page(0);
+	u32 hash = 0x811c9dc5;
+	u8 sum = 0x19;
+
+	if (!bios_rom || !bios_logo)
+		return false;
+	for (int i = 4; i < 0x9c; i++)	/* the logo */
+		hash = (hash ^ h[i]) * 0x01000193;
+	for (int i = 0xa0; i <= 0xbd; i++)
+		sum += h[i];
+	return hash == LOGO && !sum;
+}
+
+/* From here on the calls are ours */
+void bios_done(void)
+{
+	g.booting = 0;
+	bios_init();
 }
 
 /* ---- maths ---- */
@@ -384,6 +412,10 @@ void bios_swi(unsigned n, u32 swi_pc)
 {
 	s32 r1 = R[1], r3 = R[3];
 
+	if (g.booting) {
+		cpu_swi();
+		return;
+	}
 	g.left -= 40;
 	g.bios_bus = 0xe3a02004;
 	switch (n) {
