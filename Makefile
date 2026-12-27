@@ -33,6 +33,8 @@ $(BUILD)/%.o: %.c Makefile
 	@mkdir -p $(@D)
 	$(KOS_CC) $(CFLAGS) -MMD -c $< -o $@
 
+$(BUILD)/src/dc/ui.o: src/dc/ui.raw
+
 -include $(OBJ:.o=.d)
 
 # ---- PC ----
@@ -64,9 +66,11 @@ PVR_OBJ   := $(patsubst %,$(BUILD)/gpu_pvr/%.o,kos_pvr.cpp kos_prim.c kos_mem_co
 	     libpvr/pvr.cpp libpvr/ta.cpp libpvr/core.cpp libpvr/texture.cpp) $(BUILD)/gpu_pvr/nogl.o
 PVR_FLAGS := $(M32) -O2 -w -DGPU_PVR_VRAM_MB=8 -I$(GPU_PVR)
 
-$(BUILD)/gba-pvr: $(PC_NEEDS) src/dc/ppu.c $(PVR_OBJ)
+PVR_SRC := src/dc/ppu.c src/dc/ui.c
+
+$(BUILD)/gba-pvr: $(PC_NEEDS) $(PVR_SRC) src/dc/ui.raw $(PVR_OBJ)
 	$(PC_CC) $(M32) -DPVRCHECK -isystem $(GPU_PVR) -isystem $(GPU_PVR)/kos \
-		-o $@ $(PC_SRC) src/dc/ppu.c $(PVR_OBJ) -lz -lm -lstdc++ -lpthread
+		-o $@ $(PC_SRC) $(PVR_SRC) $(PVR_OBJ) -lz -lm -lstdc++ -lpthread
 
 $(BUILD)/gpu_pvr/nogl.o: src/pc/nogl.cpp
 	@mkdir -p $(@D)

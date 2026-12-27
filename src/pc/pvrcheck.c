@@ -7,6 +7,7 @@
 #include "kos_pvr.h"
 #include "core/gba.h"
 #include "dc/ppu.h"
+#include "dc/ui.h"
 
 void kos_pvr_present(void) {}
 uint64_t timer_us_gettime64(void) { return 0; }
@@ -77,6 +78,39 @@ int check_shot(const char *path, const char *prefix)
 		}
 	fclose(f);
 	return 0;
+}
+
+/* The menu, over a frame saved on the console or with no game: src/dc/ui.c */
+int check_ui(const char *gfx, const char *out, float open, int loading)
+{
+	static const char *const names[] = { "Advance Wars", "Castlevania - Aria of Sorrow", "Doom", "Drill Dozer",
+		"F-Zero - Maximum Velocity", "Golden Sun", "Mario Kart - Super Circuit", "Metroid Fusion",
+		"Pokemon - FireRed Version", "Quake", "Sonic Advance", "Super Mario Advance 3 - Yoshi's Island",
+		"Wario Land 4", "Zelda - The Minish Cap" };
+	static struct game games[14];
+	static u8 rgb[480][640][3];
+	bool game = strcmp(gfx, "-");
+	struct ui ui = { .games = games, .count = 14, .sel = game ? 6 : 8, .playing = game ? 6 : -1, .open = open, .frame = 400,
+			 .sel_frame = 380, .region = "Europe", .code = "AMKP", .fits = true, .hour = 14, .minute = 8,
+			 .loading = loading, .progress = 0.6f };
+	FILE *f;
+
+	for (int i = 0; i < 14; i++) {
+		strcpy(games[i].name, names[i]);
+		games[i].size = 4 << 20;
+	}
+	ui.controls = getenv("UI_CONTROLS") != NULL;
+	ui_size = getenv("UI_SIZE") ? atoi(getenv("UI_SIZE")) : 0;
+	if (ui_start() || (game && check_shot(gfx, out)))
+		return 1;
+	check_wanted = true;
+	for (int i = 0; i < 4; i++)
+		ui_frame(&ui);
+	if (!kos_pvr_read_front(&rgb[0][0][0], 640 * 3, 640, 480) || !(f = fopen(out, "wb")))
+		return 1;
+	fprintf(f, "P6\n640 480\n255\n");
+	fwrite(rgb, 1, sizeof(rgb), f);
+	return fclose(f);
 }
 
 /* Of the four PVR pixels to a GBA one, the nearest counts: rotated edges are finer than the GBA's */

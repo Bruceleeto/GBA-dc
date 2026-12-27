@@ -131,8 +131,21 @@ u32 rom_open(u32 size, u8 *memory, u32 frames)
 		u32 n = rom.pages - i < MB_PAGES ? rom.pages - i : MB_PAGES;
 		bool empty = true;
 
-		if (used + n > frames)
-			break;
+		if (used + n > frames) {	/* no room, but a blank one needs none */
+			if (used == frames)
+				break;
+			for (u32 k = 0; k < n && empty; k++) {
+				rom_read_page(i + k, frame(used));
+				look_for_save(frame(used));
+				empty = same(frame(used), ROM_PAGE);
+			}
+			if (!empty)
+				break;
+			for (u32 k = 0; k < n; k++)
+				put_page(i + k, blank);
+			i += n;
+			continue;
+		}
 		for (u32 k = 0; k < n; k++) {
 			rom_read_page(i + k, frame(used + k));
 			look_for_save(frame(used + k));

@@ -239,6 +239,11 @@ void jitcheck_frame(void)
 /* Call after gba_reset */
 void jitcheck_start(void)
 {
+	if (sh) {	/* another game: both sides carry on */
+		if (!reference)
+			jit_start();
+		return;
+	}
 	sh = mmap(NULL, sizeof(*sh), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 	fflush(stdout);
 	parent = getpid();

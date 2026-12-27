@@ -32,6 +32,8 @@ void rom_read_page(u32 page, u8 *to)
 	memset(to + n, 0xff, ROM_PAGE - n);
 }
 
+static u8 *block;
+
 /* ROM_FRAMES=n: as if there were room for only n pages of 32 KB */
 static int load(const char *path)
 {
@@ -43,7 +45,8 @@ static int load(const char *path)
 	n = rom_fd < 0 ? -1 : lseek(rom_fd, 0, SEEK_END);
 	if (n <= 0 || n > (off_t)(ROM_PAGE * ROM_MAX_PAGES) || frames < 16)
 		return -1;
-	rom_open(n, malloc(frames * ROM_PAGE), frames);
+	block = block ? block : malloc(frames * ROM_PAGE);
+	rom_open(n, block, frames);
 	return 0;
 }
 
@@ -136,6 +139,7 @@ extern bool check_wanted;
 void check_start(void);
 void check_frame(u32 frame, const char *shot);
 int check_shot(const char *path, const char *prefix);
+int check_ui(const char *gfx, const char *out, float open, int loading);
 #endif
 
 #ifdef JITCHECK	/* pc/jitcheck.c */
@@ -146,6 +150,7 @@ int jitcheck_end(u32 frames);
 
 int main(int argc, char **argv)
 {
+	const char *after = getenv("AFTER");	/* a game to play for 600 frames first, as if switched from the menu */
 	const char *keys = NULL, *shots = NULL, *out = "shot";
 	u32 frames = 600;
 	clock_t t;
@@ -155,8 +160,12 @@ int main(int argc, char **argv)
 		check_start();
 		return check_shot(argv[2], argv[3]);
 	}
+	if (argc == 6 && !strcmp(argv[1], "--ui")) {
+		check_start();
+		return check_ui(argv[2], argv[3], atof(argv[4]), atoi(argv[5]));
+	}
 #endif
-	if (argc < 2 || load(argv[1])) {
+	if (argc < 2 || load(after ? after : argv[1])) {
 		fprintf(stderr, "usage: %s game.gba [-n frames] [-k keys] [-s frames] [-o prefix]\n", argv[0]);
 		return 1;
 	}
@@ -176,6 +185,21 @@ int main(int argc, char **argv)
 #ifdef JITCHECK
 	jitcheck_start();
 #endif
+	if (after) {
+		for (u32 i = 0; i < 600; i++) {
+			gba_frame();
+#ifdef JITCHECK
+			jitcheck_frame();
+#endif
+		}
+		close(rom_fd);
+		if (load(argv[1]))
+			return 1;
+		gba_reset();
+#ifdef JITCHECK
+		jitcheck_start();
+#endif
+	}
 	t = clock();
 	for (u32 i = 1; i <= frames && !stop; i++) {
 		gba_keys(keys_at(keys, i));

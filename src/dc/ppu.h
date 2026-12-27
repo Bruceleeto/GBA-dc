@@ -4,6 +4,13 @@
 
 int pvr_start(void);
 
+/* Where the picture goes on the TV. Anyone may draw over it: pvr_over is called for the opaque
+ * list, after the game's, and for the translucent one. The game stays nearer than z = 5000. */
+#include "ui.h"
+extern struct ui_size pvr_view;
+extern void (*pvr_over)(bool translucent);
+void pvr_redraw(bool game);	/* the last frame again, or only what is over it */
+
 /* All that the last frame was drawn from: what each line looked like, then VRAM, palette, OAM */
 struct line {
 	u16 io[0x2c];	/* DISPCNT to BLDY */

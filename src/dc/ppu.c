@@ -32,7 +32,10 @@ u64 timer_us_gettime64(void);	/* not in the PC headers */
 #define PVR_PT_ALPHA_REF 0x011c
 #endif
 
-enum { SCALE = 2, LEFT = 80, TOP = 80, BLOCK = 64 };
+enum { BLOCK = 64 };
+
+struct ui_size pvr_view = { "", 2, 2, 80, 80 };
+void (*pvr_over)(bool translucent);
 
 /* ---- what each line looked like ---- */
 
@@ -565,8 +568,8 @@ static inline void vertex(const struct point *p, float z, const struct look *k, 
 	pvr_vertex_t *d = pvr_dr_target();
 
 	d->flags = end ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
-	d->x = p->x * SCALE + LEFT;
-	d->y = p->y * SCALE + TOP;
+	d->x = p->x * pvr_view.sx + pvr_view.left;
+	d->y = p->y * pvr_view.sy + pvr_view.top;
 	d->z = z;
 	d->u = p->u;
 	d->v = p->v;
@@ -1076,12 +1079,14 @@ static void note_times(u64 from, u64 to)
 #endif
 }
 
-static void draw_frame(void)
+void pvr_redraw(bool game)
 {
 	u64 t, from;
 
-	find_changes();
-	find_regions();
+	if (game) {
+		find_changes();
+		find_regions();
+	}
 	/* "Ready" is when the last frame starts being drawn. It reads the textures and the
 	 * palette as it goes, so they can't change until it is done. */
 	t = timer_us_gettime64();
@@ -1091,18 +1096,26 @@ static void draw_frame(void)
 	t = timer_us_gettime64();
 	pvr_waited += t - from;
 	note_times(from, t);
-	sync_palette();
-	sync_all();
+	if (game) {
+		sync_palette();
+		sync_all();
+	}
 
 	PVR_SET(PVR_FB_CFG_2, PVR_GET(PVR_FB_CFG_2) & ~8);	/* no dithering */
 	pvr_scene_begin();
 	last_hdr = NULL;
 	pvr_list_begin(PVR_LIST_OP_POLY);
-	draw_back();
+	if (game)
+		draw_back();
+	if (pvr_over)
+		pvr_over(false);
 	pvr_list_finish();
 	for (pass = 0; pass < 2; pass++) {
 		pvr_list_begin(pass ? PVR_LIST_TR_POLY : PVR_LIST_PT_POLY);
-		draw_layers();
+		if (game)
+			draw_layers();
+		if (pass && pvr_over)
+			pvr_over(true);
 		pvr_list_finish();
 	}
 	pvr_scene_finish();
@@ -1115,7 +1128,7 @@ void pvr_line(unsigned y)
 	memcpy(lines[y].io, g.io, sizeof(lines[y].io));
 	memcpy(lines[y].ref, g.bg_ref, sizeof(lines[y].ref));
 	if (y == 159)
-		draw_frame();
+		pvr_redraw(true);
 }
 
 #ifndef PVRCHECK

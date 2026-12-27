@@ -185,6 +185,8 @@ static u32 wake_up(u32 key)
 	return 0;
 }
 
+static unsigned times;
+
 /* The game wrote where code was compiled from */
 static void rewritten(u32 off)
 {
@@ -194,8 +196,6 @@ static void rewritten(u32 off)
 		return;
 	jit_counts.purges++;
 	if (!rewrites[c]) {	/* others may have looked at the flags it wants: start again, warned */
-		static unsigned times;
-
 		rewrites[c] = true;
 		if (++times == 8)	/* it makes a habit of it */
 			memset(rewrites, true, sizeof(rewrites));
@@ -2829,6 +2829,10 @@ static void jit_run(void)
 
 void jit_start(void)
 {
+	memset(rtab, 0, sizeof(rtab));
+	memset(wtab, 0, sizeof(wtab));
+	memset(rewrites, 0, sizeof(rewrites));
+	times = 0;
 	for (u32 i = 0; i < 256; i++) {
 		u32 r = i >> 4, p = i & 31;
 		struct region *e = &rtab[i];
