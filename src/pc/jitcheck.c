@@ -169,6 +169,7 @@ static const struct { const char *name; u32 at, size, base; } areas[] = {
 #define AREA(name, f, base) { name, offsetof(struct gba, f), sizeof(g.f), base }
 	AREA("IWRAM", iwram, 0x3000000), AREA("EWRAM", ewram, 0x2000000), AREA("VRAM", vram, 0x6000000),
 	AREA("I/O", io, 0x4000000), AREA("palette", pal, 0x5000000), AREA("OAM", oam, 0x7000000), AREA("save", save, 0xe000000),
+	AREA("VRAM stamps", vram_stamp, 0), AREA("VRAM block stamps", vram_block, 0),
 };
 
 static void show_area(int i)
@@ -203,6 +204,9 @@ static void sums(u32 *s)
 	s[4] = crc32(0, (u8 *)g.pal, sizeof(g.pal));
 	s[5] = crc32(0, (u8 *)g.oam, sizeof(g.oam));
 	s[6] = crc32(0, g.save, sizeof(g.save));
+	s[7] = crc32(0, (u8 *)g.vram_stamp, sizeof(g.vram_stamp));
+	s[8] = crc32(0, (u8 *)g.vram_block, sizeof(g.vram_block));
+	video_time++;		/* as a renderer would */
 }
 
 void jitcheck_frame(void)
@@ -228,7 +232,7 @@ void jitcheck_frame(void)
 	e = next(false);
 	if (e->key)
 		report(e, "a block too many");
-	for (int i = 0; i < 7; i++)
+	for (int i = 0; i < 9; i++)
 		if (e->r[i] != mine.r[i])
 			show_area(i);
 	if (e->now != mine.now)

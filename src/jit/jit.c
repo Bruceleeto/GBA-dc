@@ -26,7 +26,7 @@
 enum {
 	RT_GBR, RT_FROM,	/* C's GBR; who asked to be linked */
 	RT_LINK, RT_EXIT, RT_DISPATCH, RT_STEP, RT_STEPX,
-	RT_R32, RT_R16, RT_R8, RT_R16S, RT_W32, RT_W16, RT_W8, RT_RANGER, RT_RANGEW, RT_STALE, RT_MODE,
+	RT_R32, RT_R16, RT_R8, RT_R16S, RT_W32, RT_W16, RT_W8, RT_RANGER, RT_RANGEW, RT_STALE, RT_MODE, RT_PSR, RT_SWI,
 	RT_HASH, RT_RTAB, RT_WTAB, RT_RAM, RT_SMC, RT_N
 };
 enum { LEAVE_EXIT, LEAVE_LINK, LEAVE_DISPATCH, LEAVE_STEP, LEAVE_STALE };
@@ -35,7 +35,7 @@ enum { AT_SP = 5, AT_LR = 6, AT_PC = 8, AT_LEFT = 9, AT_NZ = 10, AT_C = 11, AT_V
 enum { FN = 8, FZ = 4, FC = 2, FV = 1, NZ = FN | FZ, ALL = 15 };
 #define BIAS 0x40000000		/* taken off the count when C wants the next edge to stop */
 
-struct region { u32 base, mask; };	/* base 0: ask C; or, if there is a mask, it is rom_map */
+struct region { u32 base, mask; };	/* base 0: ask C; or, if there is a mask, it is rom_map, or for writes video memory */
 struct hash { u32 key, code; s32 cost; u32 pad; };
 #define HASH 1024
 #define TAB 32768
@@ -448,9 +448,10 @@ static void decode_arm(struct insn *i, u32 pc)
 			}
 			i->uses = ALL;
 			i->cond_only = false;
-			if (op >> 21 & 1)
-				goto odd;
-			i->writes = 1 << rd;
+			if (!(op >> 21 & 1))
+				i->writes = 1 << rd;
+			else if (!(op >> 22 & 1))
+				i->kind = STEPX;	/* the mode, and with it the registers */
 			return;
 		}
 		logical = 0xf303 >> code & 1;
@@ -989,6 +990,17 @@ static void set_known(unsigned r, u32 v)
 	value[r] = v;
 }
 
+/* A BIOS call, unless it goes somewhere else afterwards or waits there: SoftReset, IntrWait */
+static bool stays(unsigned n) { return n && n != 4 && n != 5; }
+static void swi(u32 pc, u32 next)
+{
+	if (pend > 128)
+		flush();
+	lit(pc, 1);
+	call(RT_SWI);
+	go(next, true, 0, 0);
+}
+
 /* Let the interpreter do this one, then carry on */
 static void step(const struct insn *i)
 {
@@ -1284,7 +1296,9 @@ static bool multiple(const struct insn *i, unsigned rb, u32 list, bool load, boo
 {
 	unsigned n = __builtin_popcount(list), k = 0, slow;
 
-	if (!list || (!load && !down && (list >> rb & 1)))
+	bool late = !load && !down && (list >> rb & 1) && !(list & ((1u << rb) - 1));	/* stored first: its old value */
+
+	if (!list)
 		return false;
 	if (pend > 128)
 		flush();
@@ -1308,6 +1322,8 @@ static bool multiple(const struct insn *i, unsigned rb, u32 list, bool load, boo
 			call(RT_DISPATCH);
 		}
 	} else {
+		if (!late)
+			E(ADDI(down ? -4 * n : 4 * n, hr(rb)));
 		for (unsigned r = 0; r < 8; r++)
 			if (list >> r & 1)
 				E(STLD(hr(r), k++, 1));
@@ -1315,7 +1331,8 @@ static bool multiple(const struct insn *i, unsigned rb, u32 list, bool load, boo
 			E(LDLD(AT_LR, R_G, 0));
 			E(STLD(0, k, 1));
 		}
-		E(ADDI(down ? -4 * n : 4 * n, hr(rb)));
+		if (late)
+			E(ADDI(4 * n, hr(rb)));
 	}
 	stubs[slow].back = out;
 	return true;
@@ -1520,6 +1537,10 @@ static void one(unsigned n)
 		return;
 	default:
 	leave:
+		if (op >> 8 == 0xdf && stays(op & 0xff)) {
+			swi(pc | 1, (pc + 2) | 1);
+			return;
+		}
 		if (pend > 128)
 			flush();
 		lit(pc | 1, 1);
@@ -1548,6 +1569,38 @@ static void ror_by(u32 n, int s, int d)	/* 1 to 31; uses r0 and r1 */
 	E(OR(1, d));
 }
 
+/* C of a shift by register rs, unless that is 0; uses r0 to r2 */
+static void carry_out(unsigned rs, unsigned type, int x)
+{
+	u16 *none, *fits;
+
+	E(EXTUB(get(rs, 1, 0), 1));
+	E(TST(1, 1));
+	none = out;
+	E(BT);
+	E(MOV(x, 2));
+	if (type == 3) {
+		E(ADDI(-1, 1));
+		E(MOVI(31, 0));
+		E(AND(0, 1));
+	} else {
+		E(MOVI(32, 0));
+		E(CMPHI(0, 1));
+		fits = out;
+		E(BF);
+		E(type == 2 ? MOVI(32, 1) : MOVI(0, 2));
+		point(fits, out, true);
+		E(ADDI(-1, 1));
+	}
+	if (type)
+		E(NEG(1, 1));
+	E(type == 2 ? SHAD(1, 2) : SHLD(1, 2));
+	E(type ? SHLR(2) : SHLL(2));
+	E(MOVT(0));
+	E(STLD(0, AT_C, R_G));
+	point(none, out, true);
+}
+
 /* The flexible second operand: returns its register, x if it had to be made, or -1 and *k.
  * Uses r0 and r1. carry: keep the shifter's. */
 static int operand(const struct insn *i, int x, u32 *k, bool carry)
@@ -1569,6 +1622,8 @@ static int operand(const struct insn *i, int x, u32 *k, bool carry)
 	if ((op >> 25 & 7) == 0 && (op >> 4 & 1)) {	/* by a register */
 		if (s != x)
 			E(MOV(s, x));
+		if (carry)
+			carry_out(op >> 8 & 15, type, x);
 		s = get(op >> 8 & 15, 1, 0);
 		E(EXTUB(s, 0));
 		if (type == 3) {
@@ -1655,6 +1710,26 @@ static void arm_leave(void)
 	call(RT_DISPATCH);
 }
 
+/* V of an add or subtract with carry, from the signs. N and Z are set after it, so their place is free. */
+static void before_v(int a, int b)
+{
+	E(STLD(a, AT_NZ, R_G));
+	E(MOV(a, 0));
+	E(XOR(b, 0));
+	E(STLD(0, AT_V, R_G));
+}
+static void after_v(int d, bool sub)	/* uses r0 and r2 */
+{
+	E(LDLD(AT_NZ, R_G, 0));
+	E(LDLD(AT_V, R_G, 2));
+	E(XOR(d, 0));
+	if (!sub)
+		E(NOT(2, 2));
+	E(AND(2, 0));
+	E(SHLL(0));
+	keep_t(AT_V, false);
+}
+
 static bool arm_alu(const struct insn *i, u8 keep)
 {
 	u32 op = i->op, k = 0;
@@ -1662,12 +1737,11 @@ static bool arm_alu(const struct insn *i, u8 keep)
 	bool logical = 0xf303 >> code & 1, by_reg = !(op >> 25 & 1) && (op >> 4 & 1), result = code < 8 || code > 11;
 	int d = in_host(rd) ? hr(rd) : 1, a = -1, b;
 
-	if (by_reg && ((i->reads >> 15 & 1) || (logical && i->sets && (i->live & FC))))
-		return false;
-	if (code >= 5 && code <= 7 && (keep & FV))
+	if (by_reg && (i->reads >> 15 & 1))
 		return false;
 	fl.d = -1;
-	b = operand(i, 3, &k, logical && (keep & FC));
+	/* a shift by a register only may set C, so it isn't in sets */
+	b = operand(i, 3, &k, logical && i->sets && (by_reg ? i->live & FC : keep & FC));
 	if (code != 13 && code != 15) {
 		if (b < 0 && !i->sets && (code == 2 || code == 4) && (rn == 15 || (known >> rn & 1)) && rd != 15) {
 			k = (rn == 15 ? i->pc + 8 : value[rn]) + (code == 2 ? -k : k);
@@ -1689,11 +1763,15 @@ static bool arm_alu(const struct insn *i, u8 keep)
 	case 0x3: sum(i, d, b, a, 0, true, keep, fused(i)); break;
 	case 0x4: sum(i, d, a, b, k, false, keep, fused(i)); break;
 	case 0x5:
+		if (keep & FV)
+			before_v(a, b);
 		E(LDLD(AT_C, R_G, 0));
 		E(SHLR(0));
 		either(op_addc, d, a, b);
 		if (keep & FC)
 			keep_t(AT_C, false);
+		if (keep & FV)
+			after_v(d, false);
 		break;
 	case 0x6: case 0x7:
 		if (code == 7) {
@@ -1702,6 +1780,8 @@ static bool arm_alu(const struct insn *i, u8 keep)
 			a = b;
 			b = t;
 		}
+		if (keep & FV)
+			before_v(a, b);
 		E(LDLD(AT_C, R_G, 0));
 		E(TST(0, 0));
 		if (d == b && d != a) {
@@ -1713,6 +1793,8 @@ static bool arm_alu(const struct insn *i, u8 keep)
 		E(SUBC(b, d));
 		if (keep & FC)
 			keep_t(AT_C, true);
+		if (keep & FV)
+			after_v(d, true);
 		break;
 	case 0x8:
 		fl.how = F_TST;
@@ -1930,14 +2012,102 @@ static bool arm_transfer(const struct insn *i)
 	return true;
 }
 
+static bool arm_swap(const struct insn *i)
+{
+	u32 op = i->op;
+	unsigned rn = op >> 16 & 15, rd = op >> 12 & 15, rm = op & 15;
+	int s;
+
+	if (rn == 15 || rd == 15 || rm == 15)
+		return false;
+	if (pend > 128)
+		flush();
+	s = get(rn, 1, 0);
+	if (s != 1)
+		E(MOV(s, 1));
+	access(op >> 22 & 1 ? 6 : 4, i->pc);
+	E(STLM(0, R_HOST));
+	s = get(rn, 1, 0);
+	if (s != 1)
+		E(MOV(s, 1));
+	s = get(rm, 3, 0);
+	if (s != 3)
+		E(MOV(s, 3));
+	access(op >> 22 & 1 ? 2 : 0, i->pc);
+	E(LDLP(R_HOST, 0));
+	put(0, rd);
+	return true;
+}
+
+/* Back from an interrupt: SUBS PC, r, #n and MOVS PC, r */
+static bool returns(const struct insn *i)
+{
+	u32 op = i->op;
+
+	return i->cc < 15 && ((op & 0x0ff0f000) == 0x0250f000 || (op & 0x0ff0fff0) == 0x01b0f000);
+}
+
+static void arm_return(const struct insn *i)
+{
+	u32 op = i->op;
+	int s = get(op >> 25 & 1 ? op >> 16 & 15 : op & 15, 3, i->pc + 4);
+
+	if (s != 3)
+		E(MOV(s, 3));
+	if (op >> 25 & 1)
+		add_imm(-ror(op & 0xff, (op >> 8 & 15) * 2), 3);
+	E(MOVI(0, 1));
+	call(RT_PSR);
+	E(MOV(0, 1));
+	call(RT_DISPATCH);
+}
+
+static void step_base(unsigned rn, int by)	/* may use r0 and r2 */
+{
+	if (in_host(rn)) {
+		add_imm(by, hr(rn));
+	} else {
+		E(LDLD(rn - 8, R_G, 0));
+		add_imm(by, 0);
+		put(0, rn);
+	}
+}
+
+/* MRS and MSR. Afterwards, if it was CPSR, events get their chance: see arm_one */
+static bool arm_psr(const struct insn *i)
+{
+	u32 op = i->op;
+	unsigned rd = op >> 12 & 15;
+	int s;
+
+	if (!(op >> 21 & 1)) {
+		if (rd == 15)
+			return false;
+	} else if (op >> 25 & 1) {
+		imm(ror(op & 0xff, (op >> 8 & 15) * 2), 3);
+	} else {
+		s = get(op & 15, 3, i->pc + 4);
+		if (s != 3)
+			E(MOV(s, 3));
+	}
+	if (pend > 128)
+		flush();
+	lit(op, 1);
+	call(RT_PSR);
+	if (!(op >> 21 & 1))
+		put(0, rd);
+	return true;
+}
+
 static bool arm_multiple(const struct insn *i)
 {
 	u32 op = i->op, list = op & 0xffff;
 	unsigned rn = op >> 16 & 15, n = __builtin_popcount(list), k = 0, slow;
 	bool load = op >> 20 & 1, up = op >> 23 & 1, pre = op >> 24 & 1, wback = op >> 21 & 1;
+	bool late = !load && wback && (list >> rn & 1) && !(list & ((1u << rn) - 1));	/* stored first: its old value */
 	int b, low = up ? (pre ? 4 : 0) : -4 * (int)n + (pre ? 0 : 4), step_by = up ? 4 * n : -4 * n;
 
-	if (rn == 15 || (!load && ((list >> 15) || (wback && (list >> rn & 1)))))
+	if (rn == 15)
 		return false;
 	if (pend > 128)
 		flush();
@@ -1949,16 +2119,9 @@ static bool arm_multiple(const struct insn *i)
 	E(MOVI(4 * n, 3));
 	call(load ? RT_RANGER : RT_RANGEW);
 	slow = nstubs;
-	unless(true, list >> 15 ? S_LEAVE : S_STEP, i->pc);
-	if (wback && !(load && (list >> rn & 1))) {
-		if (in_host(rn)) {
-			add_imm(step_by, hr(rn));
-		} else {
-			E(LDLD(rn - 8, R_G, 0));
-			add_imm(step_by, 0);
-			put(0, rn);
-		}
-	}
+	unless(true, load && list >> 15 ? S_LEAVE : S_STEP, i->pc);
+	if (wback && !late && !(load && (list >> rn & 1)))
+		step_base(rn, step_by);
 	for (unsigned r = 0; r < 15; r++) {
 		if (!(list >> r & 1))
 			continue;
@@ -1973,10 +2136,15 @@ static bool arm_multiple(const struct insn *i)
 		}
 		k++;
 	}
-	if (list >> 15) {
+	if (load && list >> 15) {
 		E(LDLD(k, 1, 1));
 		arm_leave();
+	} else if (list >> 15) {
+		imm(i->pc + 12, 0);
+		E(STLD(0, k, 1));
 	}
+	if (late)
+		step_base(rn, step_by);
 	stubs[slow].back = out;
 	return true;
 }
@@ -2006,6 +2174,13 @@ static void arm_one(unsigned n)
 		imm(op & 0xff, 1);
 		call(RT_MODE);
 		go(pc + 4, true, 0, 0);
+	} else if (i->kind == STEPX && (op & 0x0d900000) == 0x01000000 && i->cc < 15 && (op & 0x02000090) != 0x90) {
+		arm_psr(i);
+		go(pc + 4, true, 0, 0);
+	} else if (i->kind == STEPX && returns(i)) {
+		arm_return(i);
+	} else if (i->kind == STEPX && i->cc < 15 && (op & 0x0f000000) == 0x0f000000 && stays(op >> 16 & 0xff)) {
+		swi(pc, pc + 4);
 	} else if (i->kind == STEPX) {
 		if (pend > 128)
 			flush();
@@ -2028,9 +2203,9 @@ static void arm_one(unsigned n)
 	} else if ((op >> 25 & 7) >= 2) {
 		done = arm_transfer(i);
 	} else if (!(op >> 25 & 1) && (op & 0x90) == 0x90) {
-		done = op & 0x60 ? arm_transfer(i) : op >> 24 & 1 ? false : arm_multiply(i, keep);
+		done = op & 0x60 ? arm_transfer(i) : op >> 24 & 1 ? arm_swap(i) : arm_multiply(i, keep);
 	} else if ((op & 0x01900000) == 0x01000000) {
-		done = false;
+		done = arm_psr(i);
 	} else {
 		done = arm_alu(i, keep);
 	}
@@ -2373,42 +2548,111 @@ static u32 slow_mode(u32 v)
 	return 0;
 }
 
-/* STM to video memory: tiles on their way in. Its cost has been paid */
-static bool store_tiles(u32 pc)
+/* op writes v if it is an MSR; an MRS answers. 0: SPSR goes back to CPSR, and on to v */
+static u32 slow_psr(u32 op, u32 v)
+{
+	unbias();
+	flags_out();
+	g.thumb = 0;
+	if (!op) {
+		cpu_set_cpsr(cpu_mrs(1 << 22));
+		v = g.thumb ? v | 1 : v & ~3u;
+	} else if (op >> 21 & 1)
+		cpu_msr(op, v);
+	else
+		v = cpu_mrs(op);
+	flags_in();
+	rebias();
+	return v;
+}
+
+/* The BIOS call at pc, which has its Thumb bit */
+static bool bios_call(u32 pc)
+{
+	u32 at = pc & ~1u, op = pc & 1 ? fetch16(at) << 16 : fetch32(at);
+
+	if (pc & 1 ? op >> 24 != 0xdf : (op >> 24 & 15) != 15 || op >> 28 == 15)
+		return false;
+	g.thumb = pc & 1;
+	g.pc = at + (g.thumb ? 2 : 4);
+	g.r[15] = at + (g.thumb ? 4 : 8);
+	bios_swi(op >> 16 & 0xff, at);
+	return true;
+}
+
+static u32 slow_swi(u32 pc)
+{
+	unbias();
+	bios_call(pc);
+	rebias();
+	return 0;
+}
+
+/* LDM or STM where compiled code can't go by itself: video memory, palette, I/O, next to code.
+ * Its cost has been paid */
+static bool several(u32 pc)
 {
 	u32 op, list, rn, n, a, end, off, v[16], k = 0;
-	bool up = true, pre = false, wback = true;
+	bool up = true, pre = false, wback = true, load, first = true;
 
 	if (pc & 1) {
 		op = fetch16(pc & ~1u);
-		if (op >> 11 != 0x18)
-			return false;
+		load = op >> 11 & 1;
 		list = op & 0xff;
 		rn = op >> 8 & 7;
+		if (op >> 12 == 0xb && (op >> 9 & 3) == 2) {
+			rn = 13;
+			up = load;
+			pre = !load;
+			list |= (op >> 8 & 1) << (load ? 15 : 14);
+		} else if (op >> 12 != 0xc) {
+			return false;
+		}
 	} else {
 		op = fetch32(pc);
-		if ((op & 0x0e508000) != 0x08000000)
+		if ((op & 0x0e400000) != 0x08000000)
 			return false;
+		load = op >> 20 & 1;
 		list = op & 0xffff;
 		rn = op >> 16 & 15;
 		up = op >> 23 & 1;
 		pre = op >> 24 & 1;
 		wback = op >> 21 & 1;
 	}
-	if (rn == 15 || !list || g.r[rn] >> 24 != 6 || (wback && (list >> rn & 1)))
+	if (rn == 15 || !list || (load && list >> 15))
 		return false;
 	n = __builtin_popcount(list);
 	end = up ? g.r[rn] + 4 * n : g.r[rn] - 4 * n;
-	a = ((up ? g.r[rn] : end) + (pre == up ? 4 : 0)) & ~3u;
-	off = a & 0x1ffff;
-	if (a >> 24 != 6 || off + 4 * n > 0x18000)
-		return false;
-	for (u32 r = 0; list; r++, list >>= 1)
-		if (list & 1)
-			v[k++] = g.r[r];
-	vram_words(off, v, n);
-	if (wback)
-		g.r[rn] = end;
+	a = (up ? g.r[rn] : end) + (pre == up ? 4 : 0);
+	off = a & 0x1fffc;
+	g.r[15] = pc & 1 ? pc + 3 : pc + 8;
+	if (!load && a >> 24 == 6 && off + 4 * n <= 0x18000 && !(list >> 15) && !(wback && (list >> rn & 1))) {
+		for (u32 r = 0; list; r++, list >>= 1)
+			if (list & 1)
+				v[k++] = g.r[r];
+		vram_words(off, v, n);
+		if (wback)
+			g.r[rn] = end;
+		return true;
+	}
+	unbias();
+	g.thumb = pc & 1;
+	g.pc = (pc & ~1u) + (g.thumb ? 2 : 4);
+	if (load && wback)
+		g.r[rn] = end;		/* a loaded base wins */
+	for (u32 r = 0; list; r++, list >>= 1) {
+		if (!(list & 1))
+			continue;
+		if (load)
+			g.r[r] = rd32(a);
+		else
+			wr32(a, r == 15 ? g.r[15] + 4 : g.r[r]);
+		if (first && !load && wback)
+			g.r[rn] = end;	/* a stored base is old only if first */
+		first = false;
+		a += 4;
+	}
+	rebias();
 	return true;
 }
 
@@ -2417,7 +2661,7 @@ static u32 slow_step(u32 pc)
 {
 	struct insn i;
 
-	if (store_tiles(pc))
+	if (several(pc))
 		return 0;
 	jit_counts.stepped++;
 	unbias();
@@ -2518,7 +2762,7 @@ static void make_runtime(void)
 {
 	static u32 (*const reads[])(u32, u32, u32) = { slow_r32, slow_r16, slow_r8, slow_r16s };
 	static u32 (*const writes[])(u32, u32) = { slow_w32, slow_w16, slow_w8 };
-	u16 *a, *b, *c, *leave, *slow, *from[4];
+	u16 *a, *b, *c, *leave, *slow, *save, *from[4];
 
 	out = (u16 *)jit_arena;
 	nlits = 0;
@@ -2697,7 +2941,59 @@ static void make_runtime(void)
 		if (odd)
 			here(odd);
 		here(from[0]);
-		here(none);
+		if (k == 2) {
+			here(none);
+		} else {
+			u16 *over = hole(BRA), *rest, *past, *same, *low;
+
+			/* Video memory, as vram_words() does it: games that draw in software live here */
+			E(NOP);
+			here(none);
+			E(TST(2, 2));
+			rest = hole(BT);
+			E(AND(1, 2));
+			lit(0x18000, 0);
+			E(CMPHS(0, 2));
+			past = hole(BT);
+			lit(at(g.vram), 0);
+			E(k ? LDWX(2, 1) : LDLX(2, 1));
+			if (k) {
+				E(EXTUW(1, 1));
+				E(EXTUW(3, 3));
+			}
+			E(CMPEQ(1, 3));
+			same = hole(BT);
+			E(k ? STWX(3, 2) : STLX(3, 2));
+			E(MOV(2, 1));
+			E(SHLR16(1));
+			E(TST(1, 1));
+			low = hole(BT);
+			E(MOV(2, 1));		/* the last 32 KB are there twice */
+			E(ADD(0, 1));
+			lit(0x8000, 0);
+			E(k ? STWX(3, 1) : STLX(3, 1));
+			here(low);
+			E(MOV(2, 0));
+			E(SHLR2(0));
+			E(SHLR2(0));
+			E(SHLR(0));
+			lit(at(&video_time), 1);
+			E(SHLL2(0));
+			E(LDL(1, 1));
+			lit(at(g.vram_stamp), 3);
+			E(STLX(1, 3));
+			E(SHLR8(0));
+			lit(at(g.vram_block), 3);
+			E(SHLL2(0));
+			E(RTS);
+			E(STLX(1, 3));
+			here(same);
+			E(RTS);
+			E(NOP);
+			here(over);
+			here(rest);
+			here(past);
+		}
 		lit(at(writes[k]), 2);
 		E(BRA);
 		point(out - 1, slow, false);
@@ -2773,22 +3069,37 @@ static void make_runtime(void)
 
 	/* The interpreter does the instruction at r1 */
 	rt_entry(RT_STEP);
+	lit(at(slow_step), 2);
+	save = out;
 	E(STSPRM(R_HOST));
 	E(MOV(1, 3));
 	save_regs();
 	E(MOV(3, 1));
-	lit(at(slow_step), 2);
 	call_c();
 	load_regs();
 	E(LDSPRP(R_HOST));
 	E(RTS);
 	E(NOP);
 
+	/* The BIOS call at r1 */
+	rt_entry(RT_SWI);
+	lit(at(slow_swi), 2);
+	E(BRA);
+	point(out - 1, save, false);
+	E(NOP);
+
+	/* MRS or MSR in r1, what it writes in r3 */
+	rt_entry(RT_PSR);
+	lit(at(slow_psr), 2);
+	a = hole(BRA);
+	E(NOP);
+
 	/* The low byte of CPSR becomes r1 */
 	rt_entry(RT_MODE);
+	lit(at(slow_mode), 2);
+	point(a, out, false);
 	E(STSPRM(R_HOST));
 	E(STLD(12, AT_SP, R_G));
-	lit(at(slow_mode), 2);
 	E(BRA);
 	point(out - 1, slow, false);
 	out[-1] |= 0x1000;	/* BSR */
@@ -2860,8 +3171,10 @@ static void jit_run(void)
 		u32 key = g.pc | g.thumb, code;
 
 		if (!compiles(key)) {
-			jit_counts.stepped++;
-			cpu_step();
+			if (!cpu_bios_irq()) {
+				jit_counts.stepped++;
+				cpu_step();
+			}
 			if (g.edge && cpu_due())
 				return;
 			continue;
@@ -2902,6 +3215,11 @@ static void jit_run(void)
 			}
 			break;
 		case LEAVE_STEP:
+			if (bios_call(g.pc)) {
+				if (cpu_due())
+					return;
+				continue;
+			}
 			slow_step(g.pc);		/* with its Thumb bit */
 			unbias();
 			flags_out();
@@ -2933,6 +3251,7 @@ void jit_start(void)
 			wtab[i] = *e;
 		} else if (r == 6) {
 			*e = (struct region){ at(g.vram), 0x1ffff };
+			wtab[i] = (struct region){ 0, 0x1ffff };
 		} else if (r >= 8 && r < 14 && (i & 31) << 20 < rom.size && rom.paged) {
 			*e = (struct region){ 0, at(rom_map) };
 		} else if (r >= 8 && r < 14 && (p + 1) << 20 <= rom.size && rom.page[p * 32] != rom.page[p * 32 + 1]) {
@@ -2954,7 +3273,7 @@ void jit_start(void)
 
 const char *const jit_entry_names[] = {
 	"", "", "rt_link", "rt_exit", "rt_dispatch", "rt_step", "rt_stepx", "rt_r32", "rt_r16", "rt_r8", "rt_r16s",
-	"rt_w32", "rt_w16", "rt_w8", "rt_ranger", "rt_rangew", "rt_stale", "rt_mode", NULL
+	"rt_w32", "rt_w16", "rt_w8", "rt_ranger", "rt_rangew", "rt_stale", "rt_mode", "rt_psr", "rt_swi", NULL
 };
 u32 jit_entry(int i) { return rt[i]; }
 u32 jit_blocks(void) { return at(first_block); }

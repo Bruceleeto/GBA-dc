@@ -325,15 +325,20 @@ static void arm_alu(u32 op)
 		R[rd] = r;
 }
 
+u32 cpu_mrs(u32 op)
+{
+	if (op >> 22 & 1)
+		return g.spsr[bank_of(g.mode)];
+	flags_hook();
+	return cpu_cpsr();
+}
+
 static void arm_psr(u32 op)
 {
-	bool spsr = op >> 22 & 1;
-	u32 v, mask = 0, old;
+	u32 v;
 
 	if (!(op >> 21 & 1)) {
-		if (!spsr)
-			flags_hook();
-		R[op >> 12 & 15] = spsr ? g.spsr[bank_of(g.mode)] : cpu_cpsr();
+		R[op >> 12 & 15] = cpu_mrs(op);
 		return;
 	}
 	if (op >> 25 & 1) {
@@ -345,11 +350,18 @@ static void arm_psr(u32 op)
 	} else {
 		v = R[op & 15];
 	}
+	cpu_msr(op, v);
+}
+
+void cpu_msr(u32 op, u32 v)
+{
+	u32 mask = 0, old;
+
 	if (op >> 19 & 1)
 		mask |= 0xf0000000;
 	if ((op >> 16 & 1) && g.mode != MODE_USR)
 		mask |= 0xff;
-	if (spsr) {
+	if (op >> 22 & 1) {
 		u32 *p = &g.spsr[bank_of(g.mode)];
 
 		*p = (*p & ~mask) | (v & mask);
@@ -671,6 +683,41 @@ void step_hook(void);	/* pc/stats.c, pc/jitcheck.c */
 #else
 #define step_hook() ((void)0)
 #endif
+
+/* What bios_init() put at 0x18 and 0x138, for games that take an interrupt every other line */
+bool cpu_bios_irq(void)
+{
+	static const u8 order[] = { 0, 1, 2, 3, 12, 14 };
+	u32 s = g.cost_s[0][0], a;
+
+	if (g.thumb || g.mode != MODE_IRQ || (g.pc != 0x18 && g.pc != 0x138))
+		return false;
+	a = R[13];
+	if (g.pc == 0x18) {
+		a -= 24;
+		for (int i = 0; i < 6; i++)
+			wr32(a + 4 * i, R[order[i]]);
+		R[13] = a;
+		R[0] = 0x04000000;
+		R[14] = 0x138;
+		R[15] = 0x13c;
+		g.bios_bus = g.bios[0x13c / 4];
+		g.left -= 5 * s + g.cost_n[0][0] + s + 7 + 2;
+		cpu_jump(rd32(0x03007ffc));
+		return true;
+	}
+	R[15] = 0x140;
+	for (int i = 0; i < 6; i++)
+		R[order[i]] = rd32(a + 4 * i);
+	R[13] = a + 24;
+	R[15] = 0x144;
+	g.bios_bus = g.bios[0x144 / 4];
+	g.left -= 2 * s + 7;
+	a = R[14] - 4;
+	cpu_set_cpsr(g.spsr[bank_of(MODE_IRQ)]);
+	cpu_jump(a);
+	return true;
+}
 
 void cpu_step(void)
 {

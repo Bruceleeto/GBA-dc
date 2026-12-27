@@ -13,6 +13,8 @@
 #define LDLX(m, n)	NM(0x000e, n, m)		/* @(r0,m) */
 #define LDWX(m, n)	NM(0x000d, n, m)
 #define LDBX(m, n)	NM(0x000c, n, m)
+#define STLX(m, n)	NM(0x0006, n, m)		/* @(r0,n) */
+#define STWX(m, n)	NM(0x0005, n, m)
 #define STL(m, n)	NM(0x2002, n, m)
 #define STW(m, n)	NM(0x2001, n, m)
 #define STB(m, n)	NM(0x2000, n, m)

@@ -144,7 +144,10 @@ void cpu_jump(u32 addr);	/* and Thumb/ARM as g.thumb says */
 void cpu_set_cpsr(u32 v);
 void cpu_control(u32 v);
 u32 cpu_cpsr(void);
+u32 cpu_mrs(u32 op);
+void cpu_msr(u32 op, u32 v);	/* the instruction, and what it writes */
 void cpu_irq(void);
+bool cpu_bios_irq(void);	/* the BIOS's way in or out of an interrupt, all at once. False: not there */
 
 /* mem.c. Addresses are aligned down; reads zero-extend, never rotate */
 u32 rd8(u32 a);
