@@ -1,0 +1,212 @@
+/* GBA sound on the AICA: nothing is mixed on the SH-4. Each sample stream is a voice looping over
+ * a ring in sound RAM that we stay ahead of; each tone is a voice looping over its waveform. */
+#include <stdlib.h>
+#include <kos.h>
+#include <dc/spu.h>
+#include <dc/sound/sound.h>
+#include <dc/sound/aica_comm.h>
+#include "sound.h"
+
+#define RING	8192u		/* in sound RAM, samples */
+#define SHAPE	128u
+#define TOP	88200u		/* the fastest PCM voice */
+
+struct sound_times sound_times;
+
+static struct stream {
+	u32 ram, sent, at;	/* samples taken from snd.ring; where the next goes */
+	u32 rate, vol, pan;
+	s32 ahead;		/* smoothed, 1/16 samples */
+	bool running;
+} streams[2];
+
+static struct voice {
+	u32 ram[2];
+	u32 shape, n, rate, vol, pan;
+	u8 use;
+	bool started;
+} voices[4];
+
+static void command(int ch, u32 what, u32 ram, u32 length, u32 rate, u32 vol, u32 pan)
+{
+	AICA_CMDSTR_CHANNEL(tmp, cmd, chan);
+
+	memset(tmp, 0, sizeof(tmp));
+	cmd->cmd = AICA_CMD_CHAN;
+	cmd->size = AICA_CMDSTR_CHANNEL_SIZE;
+	cmd->cmd_id = ch;
+	chan->cmd = what;
+	chan->base = ram;
+	chan->type = AICA_SM_8BIT;
+	chan->length = chan->loopend = length;
+	chan->loop = 1;
+	chan->freq = rate;
+	chan->vol = vol;
+	chan->pan = pan;
+	snd_sh4_to_aica(tmp, cmd->size);
+}
+
+static u32 pan_of(int side)
+{
+	return side < 0 ? 0 : side > 0 ? 255 : 128;
+}
+
+static void play_stream(int i)
+{
+	struct stream *s = &streams[i];
+	u16 h = IO(SOUNDCNT_H) >> 4 * i;
+	u32 rate = sound_rate(i), vol, pan, made = snd.made[i], change = 0;
+	s32 target = rate / 20, ahead;
+
+	vol = !rate || made == s->sent ? 0 : IO(SOUNDCNT_H) >> (2 + i) & 1 ? 255 : 128;
+	pan = pan_of((h >> 8 & 1) - (h >> 9 & 1));
+	if (!vol) {
+		s->running = false;
+		s->sent = made & ~31u;
+	} else {
+		ahead = (s->at - snd_get_pos(i)) & (RING - 1);
+		if (!s->running || ahead > (s32)RING / 2) {	/* it caught up with us, or is starting */
+			if (s->running)
+				sound_times.restarts++;
+			spu_memset_sq(s->ram, 0, RING);
+			s->at = (snd_get_pos(i) + target + 31) & (RING - 32);
+			s->ahead = target * 16;
+			s->running = true;
+			if (made - s->sent > SND_RING / 2)
+				s->sent = (made - 512) & ~31u;
+		}
+		while (made - s->sent >= 32) {
+			u32 n = (made - s->sent) & ~31u, from = s->sent & (SND_RING - 1);
+			u32 quiet = (s->at + RING / 2) & (RING - 1);
+
+			if (n > SND_RING - from)
+				n = SND_RING - from;
+			if (n > RING - s->at)
+				n = RING - s->at;
+			if (n > RING - quiet)
+				n = RING - quiet;
+			spu_memload_sq(s->ram + s->at, snd.ring[i] + from, n);
+			spu_memset_sq(s->ram + quiet, 0, n);	/* if we fall behind: silence, not an echo */
+			s->sent += n;
+			s->at = (s->at + n) & (RING - 1);
+		}
+		/* Our frames, the timers and the AICA don't quite agree on time: lean on the pitch, 2% at most */
+		ahead = ((s->at - snd_get_pos(i)) & (RING - 1)) + (made - s->sent);
+		s->ahead += (ahead * 16 - s->ahead) / 8;
+		ahead = s->ahead / 16 - target;
+		if (ahead > target)
+			ahead = target;
+		rate += (s32)(rate / 50) * ahead / target;
+		if (labs((s32)(rate - s->rate)) > (s32)(rate / 1000))
+			change |= AICA_CH_UPDATE_SET_FREQ;
+		sound_times.queued = s->ahead / 16;
+	}
+	if (vol != s->vol)
+		change |= AICA_CH_UPDATE_SET_VOL;
+	if (pan != s->pan)
+		change |= AICA_CH_UPDATE_SET_PAN;
+	if (!change)
+		return;
+	command(i, AICA_CH_CMD_UPDATE | change, 0, 0, rate, vol, pan);
+	if (change & AICA_CH_UPDATE_SET_FREQ)
+		s->rate = rate;
+	s->vol = vol;
+	s->pan = pan;
+}
+
+static void play_tone(int i)
+{
+	struct voice *v = &voices[i];
+	const struct tone *t = &snd.tone[i];
+	u32 vol = t->level, pan = pan_of(t->pan), n = SHAPE, rate, change = 0;
+
+	if (!vol && !v->vol)
+		return;
+	if (i < 3) {	/* shorter periods for higher notes */
+		while (n > 8 && t->clock / t->div * n > TOP / 2)
+			n /= 2;
+		rate = t->clock * n / t->div;
+		if (rate > TOP)
+			vol = 0, rate = TOP;	/* past hearing */
+	} else {
+		rate = t->clock / t->div;
+		while (rate > TOP / 2)
+			rate /= 2;
+	}
+	if (vol && (!v->started || v->shape != t->shape || v->n != n)) {
+		u32 ram = v->ram[i < 3 ? v->use ^= 1 : t->shape], length = i < 3 ? SHAPE : t->shape ? 127 * 8 : 32767;
+
+		if (i < 3) {
+			s8 s[SHAPE + 32] __attribute__((aligned(32)));
+
+			sound_shape(i, s, n);
+			for (u32 k = n; k < sizeof(s); k++)
+				s[k] = s[k - n];
+			spu_memload_sq(ram, s, sizeof(s));
+		}
+		command(2 + i, AICA_CH_CMD_START, ram, length, rate, vol, pan);
+		v->started = true;
+		v->shape = t->shape;
+		v->n = n;
+	} else {
+		if (rate != v->rate)
+			change |= AICA_CH_UPDATE_SET_FREQ;
+		if (vol != v->vol)
+			change |= AICA_CH_UPDATE_SET_VOL;
+		if (pan != v->pan)
+			change |= AICA_CH_UPDATE_SET_PAN;
+		if (!change)
+			return;
+		command(2 + i, AICA_CH_CMD_UPDATE | change, 0, 0, rate, vol, pan);
+	}
+	v->rate = rate;
+	v->vol = vol;
+	v->pan = pan;
+}
+
+void sound_play(void)
+{
+	u64 t = timer_us_gettime64();
+
+	for (int i = 0; i < 2; i++)
+		play_stream(i);
+	for (int i = 0; i < 4; i++)
+		play_tone(i);
+	t = timer_us_gettime64() - t;
+	sound_times.us += t;
+	if (t > sound_times.longest)
+		sound_times.longest = t;
+}
+
+void sound_pause(void)
+{
+	for (int i = 0; i < 6; i++)
+		command(i, AICA_CH_CMD_UPDATE | AICA_CH_UPDATE_SET_VOL, 0, 0, 0, 0, 0);
+	for (int i = 0; i < 2; i++)
+		streams[i].vol = 0, streams[i].running = false;
+	for (int i = 0; i < 4; i++)
+		voices[i].vol = 0;
+}
+
+int sound_start(void)
+{
+	static s8 noise[32768] __attribute__((aligned(32)));
+	u32 ram;
+
+	if (snd_init() < 0 || !(ram = snd_mem_malloc(2 * RING + 64 + 6 * (SHAPE + 32) + 2 * 32768)))
+		return -1;
+	for (int i = 0; i < 2; i++, ram += RING + 32) {
+		streams[i].ram = ram;
+		streams[i].rate = 16384;
+		spu_memset_sq(ram, 0, RING + 32);
+		command(i, AICA_CH_CMD_START, ram, RING, 16384, 0, 128);
+	}
+	for (int i = 0; i < 6; i++, ram += SHAPE + 32)
+		voices[i / 2].ram[i & 1] = ram;
+	for (int i = 0; i < 2; i++, ram += 32768) {
+		voices[3].ram[i] = ram;
+		sound_noise(i, noise, sizeof(noise));
+		spu_memload_sq(ram, noise, sizeof(noise));
+	}
+	return 0;
+}

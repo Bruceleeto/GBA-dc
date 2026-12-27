@@ -1,0 +1,14 @@
+# Reference material and local notes
+/docs/
+/CLAUDE.md
+/PLAN.md
+
+# Commercial ROMs
+/roms/
+*.gba
+*.sav
+
+# Build output
+/build/
+*.o
+*.elf
