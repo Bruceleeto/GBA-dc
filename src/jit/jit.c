@@ -38,7 +38,7 @@ enum { FN = 8, FZ = 4, FC = 2, FV = 1, NZ = FN | FZ, ALL = 15 };
 struct region { u32 base, mask; };	/* base 0: ask C; or, if there is a mask, it is rom_map */
 struct hash { u32 key, code; s32 cost; u32 pad; };
 #define HASH 1024
-#define TAB 16384
+#define TAB 32768
 
 u8 jit_arena[ARENA] __attribute__((aligned(8192)));
 struct jit_counts jit_counts;
@@ -86,7 +86,7 @@ static s32 jump_cost(u32 key)
 
 static u32 slot_of(u32 key)
 {
-	u32 i = (key * 0x9e3779b1u) >> 18;	/* 14 bits: TAB */
+	u32 i = (key * 0x9e3779b1u) >> 17;	/* 15 bits: TAB */
 
 	while (tab[i].key && tab[i].key != key)
 		i = (i + 1) & (TAB - 1);
