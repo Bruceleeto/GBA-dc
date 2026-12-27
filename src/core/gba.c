@@ -175,13 +175,13 @@ void gba_keys(u16 pressed)
 		irq_raise(IRQ_KEYPAD);
 }
 
-/* The state the BIOS leaves behind */
+/* The state the BIOS leaves behind. The save chip keeps what is in it */
 void gba_reset(void)
 {
-	memset(&g, 0, sizeof(g));
+	memset(&g, 0, offsetof(struct gba, save));
+	memset(&g.save_type, 0, sizeof(g) - offsetof(struct gba, save_type));
 	memset(&snd, 0, sizeof(snd));
 	sound_off();
-	memset(g.save, 0xff, sizeof(g.save));
 	for (unsigned i = 0; i < sizeof(g.vram_stamp) / sizeof(*g.vram_stamp); i++)
 		g.vram_stamp[i] = video_time;
 	for (unsigned i = 0; i < sizeof(g.vram_block) / sizeof(*g.vram_block); i++)

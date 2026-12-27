@@ -254,6 +254,8 @@ static void dma_run(int i)
 	d->src &= -unit;
 	d->dst &= -unit;
 	dst = d->dst;
+	if (i == 3)
+		eeprom_dma(dst, n);
 
 	g.in_dma = true;
 	g.left -= n * 2 + 2;

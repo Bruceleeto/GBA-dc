@@ -32,7 +32,7 @@ const struct ui_size ui_sizes[] = {
 	{ "Stretched", 640 / 240.0f, 480 / 160.0f, 0, 0, false },
 	{ "Smooth", 640 / 240.0f, 480 / 160.0f, 0, 0, true },
 };
-int ui_size;
+int ui_size, ui_skip;
 
 static pvr_poly_hdr_t back_hdr, under_hdr, over_hdr, text_hdr;
 static const pvr_poly_hdr_t *hdr;
@@ -406,7 +406,7 @@ static void controls(float in)
 			{ "R + X", 0x6d62a8, "Screenshot" }, { "L + X", 0x6d62a8, "Profile 10 seconds" },
 		}, {
 			{ "A", 0xd8342b, "Play or resume" }, { "B", 0x2b6fd8, "Back to game" }, { "X", 0xd9a514, "Back to game" },
-			{ "Y", 0x2f9e44, "Screen size" }, { "START", 0x6d62a8, "Restart the game" },
+			{ "Y", 0x2f9e44, "Options" }, { "START", 0x6d62a8, "Restart the game" },
 			{ "UP / DOWN", 0x6d62a8, "Choose" }, { "LEFT / RIGHT", 0x6d62a8, "Page" },
 			{ "L", 0x6d62a8, "Controls" }, { "R + X", 0x6d62a8, "Screenshot" },
 		},
@@ -432,6 +432,51 @@ static void controls(float in)
 	fade = all;
 }
 
+static void options(float in)
+{
+	static const char *const skips[UI_SKIPS] = { "Off", "Automatic", "1 of 2", "2 of 3" };
+	static const char *const what[UI_OPTIONS][4] = {
+		{ "Twice the size, every pixel the same", "The whole TV, 4:3", "The whole TV, 4:3, edges softened" },
+		{ "Draw every frame. A slow game slows down", "Leave out pictures only when a game falls behind",
+		  "Draw every second frame", "Draw every third frame" },
+	};
+	const int now[UI_OPTIONS] = { ui_size, ui_skip };
+	float x = 120, y = 150 + (1 - in) * 30, w = 400, all = fade;
+
+	fade *= in;
+	use(&over_hdr);
+	glass(x, y, w, 176, 14, 0x54449f, 0x231a58, 0.98f);
+	text(BODY, x + 20, y + 30, 0xffb05c, 1, "Options");
+	for (int i = 0; i < UI_OPTIONS; i++) {
+		const char *v = i == OPT_SIZE ? ui_sizes[ui_size].name : skips[ui_skip];
+		float ry = y + 48 + i * 36, mid = x + 285;
+
+		if (i == u->option) {
+			use(&over_hdr);
+			nine(DISC, x + 10, ry, w - 20, 30, 9, col(0xffa94d, 1), col(0xe8650a, 1));
+			nine(DISC, x + 12, ry + 1, w - 24, 14, 6, col(0xffffff, 0.35f), col(0xffffff, 0.08f));
+			vertex(x + 186, ry + 15, 456, 200, col(0xffffff, 1), false);
+			vertex(x + 195, ry + 9, 456, 200, col(0xffffff, 1), false);
+			vertex(x + 195, ry + 21, 456, 200, col(0xffffff, 1), true);
+			triangle(x + 375, ry + 15, 6, col(0xffffff, 1));
+		}
+		text(BODY, x + 22, ry + 21, i == u->option ? 0xffffff : PALE, 1, i == OPT_SIZE ? "Screen" : "Frame skip");
+		text(BODY, mid - text_width(BODY, v) / 2, ry + 21, i == u->option ? 0xffffff : PALE, 1, v);
+	}
+	text(SMALL, x + 22, y + 148, DIM, 1, what[u->option][now[u->option]]);
+	fade = all;
+}
+
+/* A word in a pill */
+static void pill(float mid, float y, const char *s)
+{
+	float w = text_width(SMALL, s) + 32;
+
+	use(&over_hdr);
+	nine(DISC, mid - w / 2, y, w, 32, 16, col(0x1d1450, 0.85f), col(0x1d1450, 0.85f));
+	text(SMALL, mid - w / 2 + 16, y + 21, 0xffffff, 1, s);
+}
+
 static void hints(float in)
 {
 	float x = 24, y = 440 + (1 - in) * 60;
@@ -441,10 +486,15 @@ static void hints(float in)
 		button(x, y, "L", 0x6d62a8, "Close");
 		return;
 	}
+	if (u->options > 0) {
+		x = button(x, y, "LEFT / RIGHT", 0x6d62a8, "Change");
+		button(x, y, "Y", 0x2f9e44, "Close");
+		return;
+	}
 	x = button(x, y, "A", 0xd8342b, on && u->sel == u->playing ? "Resume" : "Play");
 	if (on)
 		x = button(x, y, "X", 0xd9a514, "Back to game");
-	x = button(x, y, "Y", 0x2f9e44, ui_sizes[ui_size].name);
+	x = button(x, y, "Y", 0x2f9e44, "Options");
 	if (on && u->sel == u->playing)
 		x = button(x, y, "START", 0x6d62a8, "Restart");
 	button(x, y, "L", 0x6d62a8, "Controls");
@@ -472,6 +522,10 @@ static void draw_menu(bool translucent)
 	list(in);
 	if (u->controls > 0)
 		controls(u->controls);
+	if (u->options > 0)
+		options(u->options);
+	if (u->note)
+		pill(380, 18, u->note);
 	hints(in);
 }
 
@@ -498,25 +552,40 @@ void ui_frame(const struct ui *what)
 /* ---- over a game ---- */
 
 static u32 hint_left;
+static const char *note;
 
 static void draw_hint(bool translucent)
 {
 	hdr = NULL;
 	if (!translucent)
 		return;
-	fade = hint_left > 30 ? 1 : hint_left / 30.0f;
 	z = Z_OVER;
-	use(&over_hdr);
-	nine(DISC, 270, 428, 100, 32, 16, col(0x1d1450, 0.8f), col(0x1d1450, 0.8f));
-	button(284, 444, "X", 0xd9a514, "Menu");
-	if (!--hint_left)
+	fade = 1;
+	if (note)
+		pill(320, 428, note);
+	if (!note && hint_left) {
+		fade = hint_left > 30 ? 1 : hint_left / 30.0f;
+		use(&over_hdr);
+		nine(DISC, 270, 428, 100, 32, 16, col(0x1d1450, 0.8f), col(0x1d1450, 0.8f));
+		button(284, 444, "X", 0xd9a514, "Menu");
+	}
+	hint_left -= hint_left > 0;
+	if (!note && !hint_left)
 		pvr_over = NULL;
+}
+
+void ui_note(const char *what)
+{
+	note = what;
+	if (note && !pvr_over)
+		pvr_over = draw_hint;
 }
 
 void ui_playing(void)
 {
 	pvr_view = ui_sizes[ui_size];
 	pvr_over = NULL;
+	hint_left = 0;
 }
 
 void ui_hint(u32 frames)

@@ -135,7 +135,7 @@ static bool listed(const char *s, u32 n)
 void stats_frame(u32 frame);
 #endif
 #ifdef PVRCHECK	/* pc/pvrcheck.c */
-extern bool check_wanted;
+extern bool check_wanted, pvr_skip;
 void check_start(void);
 void check_frame(u32 frame, const char *shot);
 int check_shot(const char *path, const char *prefix);
@@ -151,8 +151,10 @@ int jitcheck_end(u32 frames);
 int main(int argc, char **argv)
 {
 	const char *after = getenv("AFTER");	/* a game to play for 600 frames first, as if switched from the menu */
+	const char *save = getenv("SAVE");	/* the save chip, kept in this file from run to run */
 	const char *keys = NULL, *shots = NULL, *out = "shot";
 	u32 frames = 600;
+	FILE *f;
 	clock_t t;
 
 #ifdef PVRCHECK
@@ -200,10 +202,16 @@ int main(int argc, char **argv)
 		jitcheck_start();
 #endif
 	}
+	if (save && (f = fopen(save, "rb"))) {
+		if (!fread(g.save, 1, sizeof(g.save), f))
+			fprintf(stderr, "%s is empty\n", save);
+		fclose(f);
+	}
 	t = clock();
 	for (u32 i = 1; i <= frames && !stop; i++) {
 		gba_keys(keys_at(keys, i));
 #ifdef PVRCHECK
+		pvr_skip = getenv("SKIP") && i % atoi(getenv("SKIP"));	/* draw every nth only */
 		check_wanted = listed(shots, i) || (!shots && i == frames);
 #endif
 		gba_frame();
@@ -226,6 +234,10 @@ int main(int argc, char **argv)
 		}
 	}
 	wav_close();
+	if (save && save_size() && (f = fopen(save, "wb"))) {
+		fwrite(g.save, 1, save_size(), f);
+		fclose(f);
+	}
 #ifdef JITCHECK
 	if (jitcheck_end(frames))
 		return 1;

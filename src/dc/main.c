@@ -4,6 +4,7 @@
 #include "ppu.h"
 #include "prof.h"
 #include "sound.h"
+#include "save.h"
 #include "menu.h"
 #include "pad.h"
 #include "ui.h"
@@ -91,7 +92,7 @@ static void draw_line(unsigned y)
 
 static u64 since;	/* the last report */
 
-static u32 since_frame;
+static u32 since_frame, skipped;
 
 static void clear_report(void)
 {
@@ -101,6 +102,7 @@ static void clear_report(void)
 	pvr_times = (struct pvr_times){ 0 };
 	jit_counts.stepped = 0;
 	pvr_missing = 0;
+	skipped = 0;
 	draw_us = 0;
 	pvr_waited = 0;
 	since = timer_us_gettime64();
@@ -122,6 +124,8 @@ static void report(void)
 	printf("frame %lu: %.1f fps, %lu us a frame: video %lu, waiting for the PVR %lu, the rest %lu%s\n",
 	       (unsigned long)g.frames, (double)(1e6f / all), (unsigned long)all,
 	       (unsigned long)(draw - wait), (unsigned long)wait, (unsigned long)(all - draw), pvr_missing ? " *" : "");
+	if (skipped)
+		printf("    %lu of %lu frames not drawn\n", (unsigned long)skipped, (unsigned long)frames);
 	printf("    %lu interpreted a frame; %lu blocks, %lu KB made, %lu resets, %lu purges\n",
 	       (unsigned long)jit_counts.stepped / frames, (unsigned long)jit_counts.blocks,
 	       (unsigned long)jit_counts.bytes / 1024, (unsigned long)jit_counts.resets,
@@ -142,16 +146,42 @@ static void report(void)
 	clear_report();
 }
 
+/* After a frame, with frame skip on: holds the game to one frame a vblank, which otherwise the wait
+ * for the PVR does, and says whether to leave out the next picture */
+static bool skip_next(void)
+{
+	static u32 due, in_a_row;
+	u32 now = pvr_get_vbl_count();
+	bool behind;
+
+	due++;
+	if (ui_skip == SKIP_OFF || (s32)(now - due) > 4 || (s32)(now - due) < -1)
+		due = now;	/* too late to catch up, or back from the menu */
+	while ((s32)(now - due) < 0) {
+		thd_pass();
+		now = pvr_get_vbl_count();
+	}
+	behind = now != due;
+	if (ui_skip == SKIP_AUTO ? behind && in_a_row < 2 : in_a_row < (u32)(ui_skip == SKIP_1 ? 1 : ui_skip == SKIP_2 ? 2 : 0)) {
+		in_a_row++;
+		return true;
+	}
+	in_a_row = 0;
+	return false;
+}
+
 int main(void)
 {
 	u32 was = 0, stale = 0xffff;	/* keys still down from the menu aren't the game's */
-	bool open = true;
+	bool open = true, skip = false;
 
 	printf("gba-dc: Thumb and ARM recompiled, PVR video\n");
 	if (pvr_start() || ui_start()) {
 		printf("no room for the video textures\n");
 		return 1;
 	}
+	if (save_start())
+		printf("no saving\n");
 	if (sound_start())
 		printf("no sound\n");
 	printf("vram: %lu KB free\n", (unsigned long)pvr_mem_available() / 1024);
@@ -178,6 +208,7 @@ int main(void)
 				ui_hint(240);
 			open = false;
 			was = stale = 0xffff;
+			skip = false;
 			clear_report();
 			continue;
 		}
@@ -186,8 +217,13 @@ int main(void)
 		gba_keys(keys & ~stale & 0x3ff);
 		if (new & K_X && keys & K_L)
 			prof_start();
+		pvr_skip = skip && !(new & K_X);	/* a screenshot needs this one */
+		skipped += pvr_skip;
 		gba_frame();
 		sound_play();
+		save_frame();
+		ui_note(save_note());
+		skip = skip_next();
 		prof_frame();
 		if (new & K_X && !(keys & K_L)) {
 			take_shot();
@@ -196,5 +232,7 @@ int main(void)
 		if (g.frames % 60 == 0)
 			report();
 	}
+	sound_pause();
+	save_finish(NULL);
 	return 0;
 }

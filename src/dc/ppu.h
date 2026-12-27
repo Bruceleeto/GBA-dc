@@ -25,6 +25,7 @@ struct pvr_times {
 };
 extern struct pvr_times pvr_times;
 
+extern bool pvr_skip;		/* leave the picture as it is. To be set between frames */
 void pvr_line(unsigned y);	/* a video_out: notes the line, draws the frame after the last */
 extern u32 pvr_waited;		/* us spent waiting for the PVR; the caller clears it */
 extern unsigned pvr_missing;	/* effects asked for that it can't do yet: PVR_MISS_* */

@@ -119,6 +119,7 @@ u32 rom_open(u32 size, u8 *memory, u32 frames)
 	u32 used = 0, i = 0;
 
 	memset(&rom, 0, sizeof(rom));
+	memset(g.save, 0xff, sizeof(g.save));
 	memset(blank, 0xff, sizeof(blank));
 	memset(where, 0xff, sizeof(where));
 	memset(owner, 0xff, sizeof(owner));

@@ -13,11 +13,20 @@ static inline u32 vram_off(u32 a)
 	return a >= 0x18000 ? a - 0x8000 : a;
 }
 
+/* EEPROM sits at the end of the cartridge, all of the last 16 MB unless the ROM needs them */
+static inline bool is_eeprom(u32 a)
+{
+	return a >> 24 == 13 && g.save_type == SAVE_EEPROM && (rom.size <= 0x1000000 || (a & 0xffffff) >= 0xffff00);
+}
+static u32 eeprom_read(void);
+
 static inline u32 rom_read(u32 a, unsigned size)
 {
 	u32 off = a & 0x1ffffff;
 	const u8 *p;
 
+	if (is_eeprom(a))
+		return eeprom_read();
 	if (off >= rom.size) {	/* nobody drives the bus: the address stays on it */
 		u32 lo = (off >> 1) & 0xffff, w = lo | ((lo & ~1u) + 1) << 16;
 
@@ -117,6 +126,68 @@ static void save_write(u32 a, u8 v)
 		g.flash_state = IDLE;
 		break;
 	}
+}
+
+/* One bit at a time. In: 1, 1 to read or 0 to write, the address, 64 bits if writing, 0.
+ * Out: four bits of nothing, then 64; or 1 for ready, which here it always is */
+static void eeprom_write(u32 bit)
+{
+	unsigned address = g.ee_address ? g.ee_address : 14, n;
+
+	bit &= 1;
+	if (!g.ee_got) {
+		if (!bit)
+			return;
+		g.ee_left = 0;
+		g.ee_block = 0;
+	}
+	n = ++g.ee_got;
+	if (n == 1)
+		return;
+	if (n == 2) {
+		g.ee_reads = bit;
+	} else if (n <= 2 + address) {
+		g.ee_block = g.ee_block << 1 | bit;
+	} else if (!g.ee_reads && n <= 2 + address + 64) {
+		g.ee_data = g.ee_data << 1 | bit;
+	} else {
+		u8 *p = g.save + (g.ee_block & (address == 6 ? 0x3f : 0x3ff)) * 8;
+
+		g.ee_got = 0;
+		if (g.ee_reads) {
+			for (int i = 0; i < 8; i++)
+				g.ee_data = g.ee_data << 8 | p[i];
+			g.ee_left = 68;
+			return;
+		}
+		for (int i = 0; i < 8; i++)
+			p[i] = g.ee_data >> (56 - 8 * i);
+		g.save_dirty = 1;
+	}
+}
+
+static u32 eeprom_read(void)
+{
+	if (!g.ee_left)
+		return 1;
+	return --g.ee_left < 64 ? g.ee_data >> g.ee_left & 1 : 0;
+}
+
+void eeprom_dma(u32 dst, u32 n)
+{
+	if (!is_eeprom(dst) || g.ee_address)
+		return;
+	if (n == 9 || n == 73)
+		g.ee_address = 6;
+	else if (n == 17 || n == 81)
+		g.ee_address = 14;
+}
+
+u32 save_size(void)
+{
+	static const u32 sizes[] = { 0, 0x8000, 0x10000, 0x20000, 0x2000 };
+
+	return g.save_type == SAVE_EEPROM && g.ee_address == 6 ? 0x200 : sizes[g.save_type];
 }
 
 /* ---- mGBA's debug console, for the test suite ---- */
@@ -314,6 +385,10 @@ void wr16(u32 a, u32 v)
 		vram_write(vram_off(a), v);
 		break;
 	case 7: g.oam[(a & 0x3ff) >> 1] = v; break;
+	case 13:
+		if (is_eeprom(a))
+			eeprom_write(v);
+		break;
 	}
 }
 
@@ -355,7 +430,7 @@ static u8 *plain(u32 a, u32 bytes, bool write)
 	case 7: off = a & 0x3ff; return off + bytes <= sizeof(g.oam) ? (u8 *)g.oam + off : NULL;
 	case 8: case 9: case 10: case 11: case 12: case 13:
 		off = a & 0x1ffffff;
-		if (write || off + bytes > rom.size)
+		if (write || is_eeprom(a) || off + bytes > rom.size)
 			return NULL;
 		else {
 			u32 i = off / ROM_PAGE, n = (off + bytes - 1) / ROM_PAGE - i;

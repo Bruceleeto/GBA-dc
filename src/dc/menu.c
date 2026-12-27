@@ -10,13 +10,16 @@
 #include "jit/jit.h"
 #include "menu.h"
 #include "pad.h"
+#include "ppu.h"
 #include "rom.h"
+#include "save.h"
 #include "sound.h"
 #include "ui.h"
 
 static struct game *games;
 static struct ui ui = { .playing = -1 };
 static char code[5];
+static const char *warning;	/* instead of what save.c has to say */
 static int looked_at = -1;	/* whose header was read */
 
 /* "Golden Sun (USA) [!].gba" to "Golden Sun" */
@@ -156,6 +159,7 @@ static void show(void)
 	if (ui.count)
 		ui.fits = games[ui.sel].size <= rom_room();
 	ui.frame++;
+	ui.note = warning ? warning : save_note();
 	ui_frame(&ui);
 }
 
@@ -205,6 +209,7 @@ static bool start(int i)
 		return false;
 	}
 	gba_reset();
+	save_load(games[i].path);
 	jit_start();
 	ui.playing = i;
 	return true;
@@ -224,15 +229,35 @@ static u32 pressed(u32 *held)
 	return new;
 }
 
+/* The game that was stopped is about to go: its save must be on the VMU, or the player asks twice */
+static bool may_leave(void)
+{
+	if (ui.playing < 0 || warning || save_finish(show))
+		return true;
+	warning = "Not saved! A again: lose it";
+	return false;
+}
+
+static void change(int by)
+{
+	if (ui.option == OPT_SIZE)
+		ui_size = (ui_size + UI_SIZES + by) % UI_SIZES;
+	else
+		ui_skip = (ui_skip + UI_SKIPS + by) % UI_SKIPS;
+}
+
 bool menu(void)
 {
 	u32 held;
 
 	sound_pause();
+	pvr_skip = false;
+	warning = NULL;
+	save_now();
 	pressed(&held);		/* what is down already doesn't count */
 	if (ui.playing >= 0)
 		move_to(ui.playing);
-	for (int i = 0, c = 0, help = 0;;) {
+	for (int i = 0, c = 0, o = 0, help = 0, opts = 0;;) {
 		u32 keys = pressed(&held);
 		bool on = ui.playing >= 0;
 
@@ -241,6 +266,21 @@ bool menu(void)
 		if (i < MOVE)
 			i++;
 		ui.open = ease((float)i / MOVE);
+		if (keys && !(keys & K_A))
+			warning = NULL;
+		if (!help && (keys & K_Y || (opts && keys & K_B))) {
+			opts = !opts;
+			keys = 0;
+		}
+		o += opts ? o < 10 : -(o > 0);
+		ui.options = ease(o / 10.0f);
+		if (opts && !(keys & K_X && held & K_R)) {
+			if (keys & (K_UP | K_DOWN))
+				ui.option = (ui.option + 1) % UI_OPTIONS;
+			if (keys & (K_LEFT | K_RIGHT | K_A))
+				change(keys & K_LEFT ? -1 : 1);
+			keys = 0;
+		}
 		if (keys & K_L || (help && keys & (K_A | K_B))) {
 			help = !help;
 			keys = 0;
@@ -254,14 +294,12 @@ bool menu(void)
 		} else if (on && (keys & (K_B | K_X) || (keys & K_A && ui.sel == ui.playing))) {
 			break;
 		} else if (keys & K_A && ui.count) {
-			if (start(ui.sel))
+			if (may_leave() && start(ui.sel))
 				break;
 		} else if (keys & K_START && on && ui.sel == ui.playing) {
 			gba_reset();
 			jit_start();
 			break;
-		} else if (keys & K_Y) {
-			ui_size = (ui_size + 1) % UI_SIZES;
 		}
 		if (keys & (K_UP | K_DOWN))
 			move_to(keys & K_UP ? ui.sel ? ui.sel - 1 : held & ~K_UP ? 0 : ui.count - 1 :
@@ -272,7 +310,7 @@ bool menu(void)
 			move_to(ui.sel + UI_ROWS);
 		show();
 	}
-	ui.controls = 0;
+	ui.controls = ui.options = 0;
 	close_up();
 	return true;
 }

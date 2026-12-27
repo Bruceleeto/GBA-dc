@@ -1158,8 +1158,12 @@ static void draw_frame(void)
 	pvr_show(true);
 }
 
+bool pvr_skip;
+
 void pvr_line(unsigned y)
 {
+	if (pvr_skip)
+		return;
 	memcpy(lines[y].io, g.io, sizeof(lines[y].io));
 	memcpy(lines[y].ref, g.bg_ref, sizeof(lines[y].ref));
 	if (y == 159)

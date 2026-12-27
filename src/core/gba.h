@@ -1,6 +1,7 @@
 #pragma once
 /* The portable GBA: correct first. The Dreamcast's fast paths are checked against this. */
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 typedef uint8_t u8;
@@ -108,6 +109,10 @@ struct gba {
 
 	u8 save[0x20000];
 	u8 save_type, save_dirty, flash_state, flash_bank, flash_id, flash_erase;
+	u8 ee_address;		/* how many bits: 6 (512 bytes) or 14 (8 KB), 0 until known */
+	u8 ee_got, ee_reads, ee_left;	/* bits of this command so far; it is a read; bits to send */
+	u16 ee_block;
+	u64 ee_data;
 	u16 fb[160][240];
 	u32 frames;
 	bool debug_on;
@@ -130,6 +135,10 @@ void sched_run(void);
 void video_look(void);		/* before reading DISPSTAT or VCOUNT */
 void video_plan(void);		/* after changing DISPSTAT */
 void irq_raise(u16 bits);
+
+/* mem.c */
+u32 save_size(void);		/* of g.save, 0 if the game has no save chip */
+void eeprom_dma(u32 dst, u32 n);	/* its length tells the chip's size */
 
 /* cpu.c */
 /* Runs until events need looking at. That is only noticed at an edge: a backward or indirect

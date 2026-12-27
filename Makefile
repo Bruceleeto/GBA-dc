@@ -27,7 +27,7 @@ $(BUILD)/options: FORCE
 	@echo '$(ROM) $(ROM_FRAMES)' | cmp -s - $@ || echo '$(ROM) $(ROM_FRAMES)' > $@
 
 $(BUILD)/gba.elf: $(OBJ)
-	$(KOS_CC) $(LDFLAGS) $(KOS_START) -o $@ $(OBJ) $(KOS_LIBS)
+	$(KOS_CC) $(LDFLAGS) $(KOS_START) -o $@ $(OBJ) -lz $(KOS_LIBS)
 
 $(BUILD)/%.o: %.c Makefile
 	@mkdir -p $(@D)

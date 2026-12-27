@@ -1245,7 +1245,7 @@ static bool load_fixed(unsigned how, unsigned rd, u32 a)
 	if (a & (size[how] - 1))
 		return false;
 	known &= ~(1u << rd);
-	if (a >> 24 >= 8 && a >> 24 < 14 && (a & 0x1ffffff) < rom.size) {
+	if (a >> 24 >= 8 && a >> 24 < (rom.save_type == SAVE_EEPROM ? 13 : 14) && (a & 0x1ffffff) < rom.size) {
 		v = size[how] == 4 ? rd32(a) : size[how] == 2 ? rd16(a) : rd8(a);
 		if (how == 3)
 			v = (s8)v;
@@ -3261,6 +3261,8 @@ void jit_start(void)
 		} else if (r == 6) {
 			*e = (struct region){ at(g.vram), 0x1ffff };
 			wtab[i] = (struct region){ 0, 0x1ffff };
+		} else if (r == 13 && rom.save_type == SAVE_EEPROM) {
+			/* C knows where the ROM ends and the chip starts */
 		} else if (r >= 8 && r < 14 && (i & 31) << 20 < rom.size && rom.paged) {
 			*e = (struct region){ 0, at(rom_map) };
 		} else if (r >= 8 && r < 14 && (p + 1) << 20 <= rom.size && rom.page[p * 32] != rom.page[p * 32 + 1]) {
