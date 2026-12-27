@@ -264,6 +264,14 @@ bool save_finish(void (*meanwhile)(void))
 	}
 }
 
+void save_deleted(const char *vmu_file)
+{
+	if (active && !strcmp(vmu_file, name)) {
+		last_crc = ~last_crc;
+		port = -1;
+	}
+}
+
 /* The save in this file, if it is whole */
 static const struct head *check(u8 *file, int len)
 {

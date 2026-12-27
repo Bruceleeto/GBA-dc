@@ -34,7 +34,8 @@ const struct ui_size ui_sizes[] = {
 };
 int ui_size, ui_skip;
 
-static pvr_poly_hdr_t back_hdr, under_hdr, over_hdr, text_hdr;
+static pvr_poly_hdr_t back_hdr, under_hdr, over_hdr, text_hdr, picture_hdr;
+static pvr_ptr_t picture;	/* 256x256 */
 static const pvr_poly_hdr_t *hdr;
 static const struct ui *u;
 static float z, fade;		/* everything's alpha */
@@ -73,7 +74,25 @@ int ui_start(void)
 		c.depth.write = PVR_DEPTHWRITE_DISABLE;
 		pvr_poly_compile(i == 0 ? &under_hdr : i == 1 ? &over_hdr : &text_hdr, &c);
 	}
+	picture = pvr_mem_malloc(256 * 256 * 2);
+	if (!picture)
+		return -1;
+	pvr_poly_cxt_txr(&c, PVR_LIST_TR_POLY, PVR_TXRFMT_RGB565 | PVR_TXRFMT_NONTWIDDLED, 256, 256, picture, PVR_FILTER_BILINEAR);
+	c.gen.culling = PVR_CULLING_NONE;
+	c.depth.comparison = PVR_DEPTHCMP_ALWAYS;
+	c.depth.write = PVR_DEPTHWRITE_DISABLE;
+	pvr_poly_compile(&picture_hdr, &c);
 	return 0;
+}
+
+void ui_picture(const u16 *rows, int y, int n)
+{
+	volatile u32 *to = (volatile u32 *)picture + y * 128;
+	const u32 *from = (const u32 *)rows;
+
+	for (; n; n--, to += 128, from += 120)
+		for (int x = 0; x < 120; x++)
+			to[x] = from[x];
 }
 
 /* ---- pieces ---- */
@@ -299,11 +318,25 @@ static void header(float in)
 	text(BODY, 587 - text_width(BODY, s) / 2, y - 4, 0xffffff, 1, s);
 }
 
+static void preview(float x, float y, float w, float h)
+{
+	u32 c = col(0xffffff, u->preview);
+	/* the texture is as big as the text's in quad()'s eyes */
+	const float right = 239.5f * TW / 256, low = 159.5f * TH / 256;
+
+	use(&picture_hdr);
+	quad(x, y, x + w, y + h, 0.5f * TW / 256, 0.5f * TH / 256, right, low, c, c);
+}
+
 static void window(void)
 {
 	const float x = 24, y = 84, w = 320, h = 160 * 4 / 3.0f;
 
 	use(&over_hdr);
+	if (u->playing >= 0 && u->preview > 0) {
+		preview(x, y, w, h);
+		return;
+	}
 	if (u->playing >= 0) {
 		nine(DISC, x, y, w, 70, 4, col(0xffffff, 0.13f), col(0xffffff, 0));
 		nine(DISC, x + 8, y + 8, 78, 22, 11, col(0, 0.6f), col(0, 0.6f));
@@ -331,6 +364,8 @@ static void window(void)
 		nine(RING, x + w / 2 - s, y + 86 - s, 2 * s, 2 * s, s, col(0xffffff, 0.7f), col(0xffffff, 0.2f));
 		triangle(x + w / 2 - 10, y + 86, 17, col(0xffffff, 1));
 		text(BODY, x + w / 2 - text_width(BODY, m) / 2, y + 160, 0xffffff, 1, m);
+		if (u->preview > 0 && !u->message)
+			preview(x, y, w, h);
 	}
 }
 
@@ -440,17 +475,18 @@ static void options(float in)
 		{ "Twice the size, every pixel the same", "The whole TV, 4:3", "The whole TV, 4:3, edges softened" },
 		{ "Draw every frame. A slow game slows down", "Leave out pictures only when a game falls behind",
 		  "Draw every second frame", "Draw every third frame" },
-		{ "Games start at once", "Games start with the GBA's own logo", "The logo needs a gba_bios.bin beside the games" },
+		[OPT_SAVES] = { "See what is on the VMUs, and delete it" },
+		[OPT_LOGO] = { "Games start at once", "Games start with the GBA's own logo", "The logo needs a gba_bios.bin beside the games" },
 	};
-	const int now[UI_OPTIONS] = { ui_size, ui_skip, !bios_rom ? 2 : bios_logo };
-	float x = 120, y = 132 + (1 - in) * 30, w = 400, all = fade;
+	const int now[UI_OPTIONS] = { ui_size, ui_skip, !bios_rom ? 2 : bios_logo, 0 };
+	float x = 120, y = 114 + (1 - in) * 30, w = 400, all = fade;
 
 	fade *= in;
 	use(&over_hdr);
-	glass(x, y, w, 212, 14, 0x54449f, 0x231a58, 0.98f);
+	glass(x, y, w, 248, 14, 0x54449f, 0x231a58, 0.98f);
 	text(BODY, x + 20, y + 30, 0xffb05c, 1, "Options");
 	for (int i = 0; i < UI_OPTIONS; i++) {
-		const char *v = i == OPT_SIZE ? ui_sizes[ui_size].name : i == OPT_SKIP ? skips[ui_skip] : logos[now[i]];
+		const char *v = i == OPT_SIZE ? ui_sizes[ui_size].name : i == OPT_SKIP ? skips[ui_skip] : i == OPT_LOGO ? logos[now[i]] : "Open";
 		float ry = y + 48 + i * 36, mid = x + 285;
 
 		if (i == u->option) {
@@ -462,10 +498,60 @@ static void options(float in)
 			vertex(x + 195, ry + 21, 456, 200, col(0xffffff, 1), true);
 			triangle(x + 375, ry + 15, 6, col(0xffffff, 1));
 		}
-		text(BODY, x + 22, ry + 21, i == u->option ? 0xffffff : PALE, 1, i == OPT_SIZE ? "Screen" : i == OPT_SKIP ? "Frame skip" : "GBA logo");
+		text(BODY, x + 22, ry + 21, i == u->option ? 0xffffff : PALE, 1, i == OPT_SIZE ? "Screen" : i == OPT_SKIP ? "Frame skip" : i == OPT_LOGO ? "GBA logo" : "Saves");
 		text(BODY, mid - text_width(BODY, v) / 2, ry + 21, i == u->option ? 0xffffff : PALE, 1, v);
 	}
-	text(SMALL, x + 22, y + 184, DIM, 1, what[u->option][now[u->option]]);
+	text(SMALL, x + 22, y + 220, DIM, 1, what[u->option][now[u->option]]);
+	fade = all;
+}
+
+static void saves(float in)
+{
+	const struct ui_files *f = u->files;
+	float x = 16, y = 76 + (1 - in) * 30, w = 608, all = fade;
+	const struct ui_file *it;
+	char s[80];
+
+	fade *= in;
+	use(&over_hdr);
+	glass(x, y, w, 336, 14, 0x54449f, 0x231a58, 0.98f);
+	text(BODY, x + 20, y + 28, 0xffb05c, 1, "Saves");
+	if (!f->vmus)
+		snprintf(s, sizeof(s), "No VMU");
+	else if (f->room < 0)
+		snprintf(s, sizeof(s), "VMU %s can't be read", f->vmu);
+	else
+		snprintf(s, sizeof(s), "VMU %s:  %d blocks free", f->vmu, f->room);
+	text(SMALL, x + w - 20 - text_width(SMALL, s), y + 27, PALE, 1, s);
+	if (f->vmus && f->room >= 0 && !f->count)
+		text(BODY, x + w / 2 - text_width(BODY, "Nothing on it") / 2, y + 170, DIM, 1, "Nothing on it");
+	for (int i = 0; i < UI_FILE_ROWS && f->top + i < f->count; i++) {
+		bool on = f->top + i == f->sel;
+		float ry = y + 42 + i * 28;
+
+		it = &f->file[f->top + i];
+		if (on) {
+			use(&over_hdr);
+			nine(DISC, x + 10, ry, w - 20, 26, 9, col(0xffa94d, 1), col(0xe8650a, 1));
+			nine(DISC, x + 12, ry + 1, w - 24, 12, 6, col(0xffffff, 0.35f), col(0xffffff, 0.08f));
+		}
+		text_fit(BODY, x + 22, ry + 19, 330, on ? 0xffffff : it->ours ? 0xffb05c : PALE, 1, *it->title ? it->title : it->name, false);
+		text(SMALL, x + 368, ry + 18, on ? 0xffffff : DIM, 1, it->name);
+		snprintf(s, sizeof(s), "%d block%s", it->blocks, it->blocks == 1 ? "" : "s");
+		text(SMALL, x + w - 24 - text_width(SMALL, s), ry + 18, on ? 0xffffff : PALE, 1, s);
+	}
+	if (f->said)
+		text(SMALL, x + 22, y + 318, 0xffb05c, 1, f->said);
+	else if (f->count)
+		text(SMALL, x + 22, y + 318, DIM, 1, "In orange: saves made by GBA-dc");
+	if (f->ask && f->count) {
+		it = &f->file[f->sel];
+		use(&over_hdr);
+		glass(130, 190, 380, 104, 14, 0x8a3a3a, 0x3a1430, 0.98f);
+		text_fit(BODY, 150, 220, 340, 0xffffff, 1, *it->title ? it->title : it->name, false);
+		text(SMALL, 150, 242, PALE, 1, "Delete it? It can't be brought back.");
+		button(button(150, 270, "A", 0xd8342b, "Delete"), 270, "B", 0x2b6fd8, "Keep it");
+	}
 	fade = all;
 }
 
@@ -486,6 +572,14 @@ static void hints(float in)
 
 	if (u->controls > 0) {
 		button(x, y, "L", 0x6d62a8, "Close");
+		return;
+	}
+	if (u->saves > 0) {
+		x = button(x, y, "A", 0xd8342b, "Delete");
+		if (u->files->vmus > 1)
+			x = button(x, y, "LEFT / RIGHT", 0x6d62a8, "Next VMU");
+		x = button(x, y, "START", 0x6d62a8, "Look again");
+		button(x, y, "B", 0x2b6fd8, "Close");
 		return;
 	}
 	if (u->options > 0) {
@@ -526,6 +620,8 @@ static void draw_menu(bool translucent)
 		controls(u->controls);
 	if (u->options > 0)
 		options(u->options);
+	if (u->saves > 0)
+		saves(u->saves);
 	if (u->note)
 		pill(380, 18, u->note);
 	hints(in);

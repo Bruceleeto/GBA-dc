@@ -1,5 +1,6 @@
 # Dreamcast:  source environ.sh, then   make [ROM=Mario] [ROM_FRAMES=n]
 #             make cdi: build/gba-dc.cdi, a disc with what is in disc/roms and disc/bios
+#             make previews: pictures of the games for the menu; make cdi does it too
 # This PC:    make pc | stats | jitcheck | pvrcheck
 
 BUILD := build
@@ -29,7 +30,7 @@ $(BUILD)/options: FORCE
 $(BUILD)/gba.elf: $(OBJ)
 	$(KOS_CC) $(LDFLAGS) $(KOS_START) -o $@ $(OBJ) -lz $(KOS_LIBS)
 
-cdi: $(BUILD)/gba.elf
+cdi: $(BUILD)/gba.elf previews
 	mkdcdisc -e $< -D disc -n GBA-dc -N -o $(BUILD)/gba-dc.cdi
 
 $(BUILD)/%.o: %.c Makefile
@@ -88,8 +89,12 @@ $(BUILD)/gpu_pvr/%.c.o: $(GPU_PVR)/%.c
 	@mkdir -p $(@D)
 	gcc $(PVR_FLAGS) -I$(GPU_PVR)/kos -c $< -o $@
 
+# The menu's pictures, of games that have none yet
+previews: $(BUILD)/gba-pc
+	find disc/roms $(BUILD)/pc -maxdepth 1 -iname '*.gba' -print0 | xargs -0 -r -P $(shell nproc) -I{} $< {} -p previews
+
 clean:	# not build/pc, where the ROMs are
 	rm -rf $(BUILD)/src $(BUILD)/gba.elf $(BUILD)/gba.map $(BUILD)/options
 
 FORCE:
-.PHONY: all cdi pc stats jitcheck pvrcheck clean FORCE
+.PHONY: all cdi previews pc stats jitcheck pvrcheck clean FORCE

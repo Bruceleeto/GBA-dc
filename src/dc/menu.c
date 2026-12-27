@@ -7,6 +7,7 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+#include "files.h"
 #include "jit/jit.h"
 #include "menu.h"
 #include "pad.h"
@@ -46,6 +47,8 @@ static void tidy(char *name, size_t len, const char *file, bool brackets)
 static void look_in(const char *dir, bool deeper)
 {
 	char roms[16] = "";
+	int from = ui.count;
+	bool pictures = false;
 	file_t d = fs_open(dir, O_RDONLY | O_DIR);
 	const dirent_t *e;
 
@@ -55,6 +58,7 @@ static void look_in(const char *dir, bool deeper)
 		size_t n = strlen(e->name);
 		struct game *more, *it;
 
+		pictures |= !strcasecmp(e->name, "previews");
 		if (deeper && !strcasecmp(e->name, "roms"))
 			snprintf(roms, sizeof(roms), "%s/%.4s", dir, e->name);
 		if (n < 5 || strcasecmp(e->name + n - 4, ".gba") || *e->name == '.' ||
@@ -71,6 +75,8 @@ static void look_in(const char *dir, bool deeper)
 		it->size = e->size > 0 ? e->size : 0;
 	}
 	fs_close(d);
+	for (int i = from; i < ui.count; i++)
+		games[i].picture = pictures;
 	if (*roms)
 		look_in(roms, false);
 }
@@ -121,6 +127,7 @@ int menu_start(u32 most)
 		twin = next;
 	}
 	ui.games = games;
+	ui.files = &files;
 	if (!ui.count)
 		ui.message = "No games found";
 	printf("menu: %d games\n", ui.count);
@@ -165,6 +172,46 @@ static void look_at(int i)
 	ui.code = code;
 }
 
+/* The chosen game's picture, from previews/ beside it: some of it each frame, so that the menu goes on */
+static void show_preview(void)
+{
+	static u16 rows[16 * 240] __attribute__((aligned(32)));
+	static file_t f = FILEHND_INVALID;
+	static int of = -1, y;		/* the game, and how much is there */
+	bool wanted = ui.count && ui.sel != ui.playing && !ui.loading && games[ui.sel].picture;
+
+	if (of != ui.sel || !wanted) {
+		ui.preview = ui.preview > 0.2f ? ui.preview - 0.2f : 0;	/* the old one goes first */
+		if (f != FILEHND_INVALID)
+			fs_close(f);
+		f = FILEHND_INVALID;
+		if (!wanted || ui.preview > 0) {
+			of = wanted ? -1 : of;
+			y = wanted ? 0 : y;
+			return;
+		}
+		if (ui.frame - ui.sel_frame > 12) {
+			const char *path = games[ui.sel].path, *name = strrchr(path, '/') + 1;
+			char pic[256];
+
+			snprintf(pic, sizeof(pic), "%.*spreviews/%s.pic", (int)(name - path), path, name);
+			f = fs_open(pic, O_RDONLY);
+			of = ui.sel;
+			y = 0;
+		}
+	} else if (y < 160 && f != FILEHND_INVALID) {
+		if (fs_read(f, rows, sizeof(rows)) == sizeof(rows)) {
+			ui_picture(rows, y, 16);
+			y += 16;
+		} else {
+			fs_close(f);
+			f = FILEHND_INVALID;
+		}
+	} else if (y == 160 && ui.preview < 1) {
+		ui.preview = ui.preview > 0.9f ? 1 : ui.preview + 0.1f;
+	}
+}
+
 static void show(void)
 {
 	static time_t minute;
@@ -186,6 +233,7 @@ static void show(void)
 	if (ui.count)
 		ui.fits = games[ui.sel].size <= rom_room();
 	ui.frame++;
+	show_preview();
 	ui.note = warning ? warning : save_note();
 	ui_frame(&ui);
 }
@@ -271,7 +319,7 @@ static void change(int by)
 		ui_size = (ui_size + UI_SIZES + by) % UI_SIZES;
 	else if (ui.option == OPT_LOGO)
 		bios_logo = !bios_logo && bios_rom;
-	else
+	else if (ui.option == OPT_SKIP)
 		ui_skip = (ui_skip + UI_SKIPS + by) % UI_SKIPS;
 }
 
@@ -286,7 +334,7 @@ bool menu(void)
 	pressed(&held);		/* what is down already doesn't count */
 	if (ui.playing >= 0)
 		move_to(ui.playing);
-	for (int i = 0, c = 0, o = 0, help = 0, opts = 0;;) {
+	for (int i = 0, c = 0, o = 0, v = 0, help = 0, opts = 0, vmus = 0;;) {
 		u32 keys = pressed(&held);
 		bool on = ui.playing >= 0;
 
@@ -295,6 +343,12 @@ bool menu(void)
 		if (i < MOVE)
 			i++;
 		ui.open = ease((float)i / MOVE);
+		if (vmus && !(keys & K_X && held & K_R)) {
+			vmus = files_keys(keys);
+			keys = 0;
+		}
+		v += vmus ? v < 10 : -(v > 0);
+		ui.saves = ease(v / 10.0f);
 		if (keys && !(keys & K_A))
 			warning = NULL;
 		if (!help && (keys & K_Y || (opts && keys & K_B))) {
@@ -306,7 +360,11 @@ bool menu(void)
 		if (opts && !(keys & K_X && held & K_R)) {
 			if (keys & (K_UP | K_DOWN))
 				ui.option = (ui.option + (keys & K_UP ? UI_OPTIONS - 1 : 1)) % UI_OPTIONS;
-			if (keys & (K_LEFT | K_RIGHT | K_A))
+			if (ui.option == OPT_SAVES && keys & K_A) {
+				save_finish(show);	/* one at a time on the VMU */
+				files_open();
+				vmus = 1;
+			} else if (keys & (K_LEFT | K_RIGHT | K_A))
 				change(keys & K_LEFT ? -1 : 1);
 			keys = 0;
 		}
@@ -339,7 +397,7 @@ bool menu(void)
 			move_to(ui.sel + UI_ROWS);
 		show();
 	}
-	ui.controls = ui.options = 0;
+	ui.controls = ui.options = ui.saves = 0;
 	close_up();
 	return true;
 }

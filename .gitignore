@@ -10,6 +10,8 @@
 /disc/roms/*
 /disc/bios/*
 !/disc/*/.gitkeep
+# Free to share
+!/disc/roms/Dangerous Xmas.gba
 gba_bios.bin
 
 # Build output
@@ -17,3 +19,4 @@ gba_bios.bin
 *.o
 *.elf
 *.cdi
+!/gba-dc.cdi

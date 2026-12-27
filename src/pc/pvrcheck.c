@@ -102,11 +102,29 @@ int check_ui(const char *gfx, const char *out, float open, int loading)
 	ui.controls = getenv("UI_CONTROLS") != NULL;
 	ui.options = getenv("UI_OPTIONS") != NULL;
 	ui.note = getenv("UI_NOTE");
+	if (getenv("UI_SAVES")) {
+		static struct ui_files list = { .vmu = "A1", .vmus = 2, .room = 87, .count = 6, .sel = 1, .file = {
+			{ "GBAAMKP00", "Mario Kart - Super Circuit (Euro", 8, true }, { "GBABPRE00", "Pokemon - FireRed Version (USA)", 61, true },
+			{ "SONICADV_SYS", "SONIC ADVENTURE", 10, false }, { "SONICADV_INT", "", 18, false },
+			{ "GBAA3AE00", "Super Mario Advance 3 - Yoshi's", 5, true }, { "EVO_DATA.001", "Soul Calibur", 11, false } } };
+
+		list.ask = atoi(getenv("UI_SAVES")) == 2;
+		ui.saves = 1;
+		ui.files = &list;
+	}
 	ui_size = getenv("UI_SIZE") ? atoi(getenv("UI_SIZE")) : 0;
 	ui_skip = getenv("UI_SKIP") ? atoi(getenv("UI_SKIP")) : 0;
 	ui.option = getenv("UI_OPTION") ? atoi(getenv("UI_OPTION")) : ui_skip > 0;
 	if (ui_start() || (game && check_shot(gfx, out)))
 		return 1;
+	if (getenv("UI_PREVIEW") && (f = fopen(getenv("UI_PREVIEW"), "rb"))) {
+		static u16 pic[160][240];
+
+		if (fread(pic, 1, sizeof(pic), f) == sizeof(pic))
+			ui_picture(pic[0], 0, 160);
+		fclose(f);
+		ui.preview = 1;
+	}
 	check_wanted = true;
 	for (int i = 0; i < 4; i++)
 		ui_frame(&ui);

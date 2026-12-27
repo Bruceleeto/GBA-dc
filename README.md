@@ -10,14 +10,18 @@ A Game Boy Advance emulator for the Dreamcast, written from scratch around its S
 - **Saves on a VMU**, one file a game.
 - **No BIOS needed.** With one, games start with the GBA's own logo.
 
-No games and no BIOS come with it.
+One free game comes with it: **Dangerous Xmas** by the Spoutnick Team, second in the GBAX 2003 coding competition.
 
-## Make a disc
+## Just try it
+
+`gba-dc.cdi` is a ready-made disc with Dangerous Xmas on it: burn it to a CD-R, or open it in an emulator.
+
+## Make a disc with your own games
 
 You need [KallistiOS](https://github.com/KallistiOS/KallistiOS) and
 [mkdcdisc](https://gitlab.com/simulant/mkdcdisc).
 
-1. Put your games in `disc/roms/`, as `.gba` files (not zipped).
+1. Put your games in `disc/roms/`, as `.gba` files (not zipped). Dangerous Xmas is there already.
 2. If you want the logo, put your BIOS in `disc/bios/` as `gba_bios.bin`. This is optional.
 3. With KallistiOS's `environ.sh` sourced:
 
@@ -26,6 +30,9 @@ make cdi
 ```
 
 That makes `build/gba-dc.cdi`: burn it to a CD-R, or open it in an emulator.
+
+It also plays the start of each game on the PC to take a picture of it for the menu. To use your own, replace the one in
+`disc/roms/previews/`: 240x160, raw RGB565.
 
 ## Buttons
 
@@ -41,13 +48,15 @@ That makes `build/gba-dc.cdi`: burn it to a CD-R, or open it in an emulator.
 | A | play, or resume |
 | B or X | back to the game |
 | Start | restart the game |
-| Y | options: picture size, frame skip, GBA logo |
+| Y | options: picture size, frame skip, GBA logo, saves |
 | L | the list of buttons |
 
 ## Saves
 
 A game's save goes to a VMU about a second after the game makes it. Wait for "Saved" before switching off.
 Most games need a few blocks, Pokemon many more.
+
+**Saves** in the options lists what is on each VMU, and can delete it.
 
 ## What doesn't work yet
 
@@ -68,4 +77,5 @@ To [KallistiOS](https://github.com/KallistiOS/KallistiOS),
 
 ## Licence
 
-MIT: see `LICENSE`.
+MIT: see `LICENSE`. Dangerous Xmas belongs to its authors: Pascal Bosquet, Bertrand Dupuy, Francois Claessens and
+Yannis Brown, the Spoutnick Team.

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -142,6 +143,52 @@ int check_shot(const char *path, const char *prefix);
 int check_ui(const char *gfx, const char *out, float open, int loading);
 #endif
 
+/* -p folder: the menu's picture of a game, 240x160 in RGB565, as <beside the game>/folder/<its file name>.pic.
+ * Of some moments in its first 40 seconds, the one with the most to see: what packs worst */
+static char pic_path[1024];
+static u16 pic[160][240];
+static uLongf pic_best;
+
+static void no_line(unsigned y) { (void)y; }
+
+static bool pic_start(const char *game, const char *folder)
+{
+	const char *slash = strrchr(game, '/'), *file = slash ? slash + 1 : game;
+	int n = snprintf(pic_path, sizeof(pic_path), "%.*s%s", (int)(file - game), game, folder);
+
+	mkdir(pic_path, 0777);
+	snprintf(pic_path + n, sizeof(pic_path) - n, "/%s.pic", file);
+	return access(pic_path, F_OK) != 0;
+}
+
+static void pic_frame(u32 i)
+{
+	static u8 packed[sizeof(g.fb) * 2];
+	uLongf n = sizeof(packed);
+
+	video_out = i % 60 == 59 ? video_line : no_line;	/* the next one */
+	if (i < 300 || i % 60 || compress(packed, &n, (const u8 *)g.fb, sizeof(g.fb)) != Z_OK || n <= pic_best)
+		return;
+	pic_best = n;
+	for (int y = 0; y < 160; y++)
+		for (int x = 0; x < 240; x++) {
+			u16 c = g.fb[y][x], v = c >> 5 & 31;
+
+			pic[y][x] = (c & 31) << 11 | v << 6 | (v >> 4) << 5 | (c >> 10 & 31);
+		}
+}
+
+static int pic_end(void)
+{
+	FILE *f = fopen(pic_path, "wb");
+
+	if (!f || fwrite(pic, 1, sizeof(pic), f) != sizeof(pic) || fclose(f)) {
+		perror(pic_path);
+		return 1;
+	}
+	return 0;
+}
+
 #ifdef JITCHECK	/* pc/jitcheck.c */
 void jitcheck_start(void);
 void jitcheck_frame(void);
@@ -179,6 +226,12 @@ int main(int argc, char **argv)
 		case 'u': until = argv[i + 1]; break;
 		case 'w': wav_open(argv[i + 1]); break;
 		case 'o': out = argv[i + 1]; break;
+		case 'p':
+			if (!pic_start(argv[1], argv[i + 1]))
+				return 0;	/* there already */
+			frames = 2700;
+			keys = "1230:A,1530:A,1830:START,2130:A";	/* past a choice of language */
+			break;
 		}
 #ifdef PVRCHECK
 	check_start();
@@ -223,13 +276,15 @@ int main(int argc, char **argv)
 #endif
 		gba_frame();
 		wav_frame();
+		if (*pic_path)
+			pic_frame(i);
 #ifdef JITCHECK
 		jitcheck_frame();
 #endif
 #ifdef STATS
 		stats_frame(i);
 #endif
-		if (listed(shots, i) || (!shots && i == frames)) {
+		if (!*pic_path && (listed(shots, i) || (!shots && i == frames))) {
 			char path[512];
 
 			snprintf(path, sizeof(path), "%s-%u.png", out, i);
@@ -241,6 +296,8 @@ int main(int argc, char **argv)
 		}
 	}
 	wav_close();
+	if (*pic_path)
+		return pic_end();
 	if (save && save_size() && (f = fopen(save, "wb"))) {
 		fwrite(g.save, 1, save_size(), f);
 		fclose(f);
