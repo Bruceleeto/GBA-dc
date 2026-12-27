@@ -12,3 +12,4 @@
 /build/
 *.o
 *.elf
+/local.mk
