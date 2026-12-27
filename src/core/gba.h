@@ -155,6 +155,7 @@ void wr16(u32 a, u32 v);
 void wr32(u32 a, u32 v);
 u32 fetch16(u32 a);
 bool mem_copy(u32 dst, u32 src, u32 bytes, unsigned unit);	/* false: not a simple one, nothing done */
+void vram_words(u32 off, const u32 *s, unsigned n);
 u32 fetch32(u32 a);
 extern void (*find_pc)(void);		/* makes g.r[15] right, if it may not be */
 extern void (*code_written)(u32 off);	/* a write near compiled code; off from g.iwram */

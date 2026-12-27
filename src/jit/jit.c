@@ -552,8 +552,21 @@ static void decode(struct insn *i, u32 pc, bool thumb)
 		decode_arm(i, pc);
 }
 
-/* Which flags does the code at pc read before setting them? Thumb code comes from compilers, whose
- * calls and returns carry none. ARM code may be written by hand: Quake's functions answer in them. */
+/* Do calls and returns here carry no flags? True of what compilers make: Thumb code in ROM. ARM code, and
+ * anything in RAM, may be written by hand: Quake's functions answer in flags, Golden Sun's BX to ARM. */
+static bool tidy(u32 pc, bool thumb) { return thumb && !ram_at(pc); }
+enum { BX_PC = 0x4778 };	/* on into ARM code: not a return */
+
+/* And calls to target, unless it is only a BX to anywhere, perhaps after loading an address: Golden Sun 2 */
+static bool tidy_call(u32 target)
+{
+	target &= ~1u;
+	if ((fetch16(target) & 0xf800) == 0x4800)
+		target += 2;
+	return (fetch16(target) & 0xff80) != 0x4700;
+}
+
+/* Which flags does the code at pc read before setting them? */
 static u32 own, own_end;	/* the block being compiled */
 
 static u8 wanted_at(u32 pc, bool thumb, int depth)
@@ -579,10 +592,10 @@ static u8 wanted_at(u32 pc, bool thumb, int depth)
 			continue;
 		}
 		switch (i.kind) {
-		case INDIRECT: return thumb ? wanted : wanted | undecided;
+		case INDIRECT: return tidy(i.pc, thumb) && i.op != BX_PC ? wanted : wanted | undecided;
 		case BL:
-			if (thumb)
-				return wanted;
+			if (tidy(i.pc, thumb))
+				return tidy_call(i.target) ? wanted : wanted | undecided;
 			/* fallthrough */
 		case B: pc = i.target; break;
 		case STEPX: return wanted | undecided;
@@ -2114,12 +2127,35 @@ static void finish(void)
 	nlits = 0;
 }
 
+/* Hand-written ARM code in RAM likes to write the instructions it is about to run: STR to just ahead of
+ * itself (Tony Hawk's Pro Skater 2), or stores through a register got from ADD r, PC, #n (Golden Sun 2).
+ * The block has to stop before those. Where does i write, if that is known? */
+static struct { u16 known; u32 at[16]; } ahead;
+
+static u32 writes_at(const struct insn *i)
+{
+	u32 d = i->op >> 12 & 15, n = i->op >> 16 & 15, imm = i->op & 0xff, by = i->op >> 7 & 30;
+
+	ahead.known |= 1 << 15;
+	ahead.at[15] = i->pc + 8;
+	if (i->memory == 2 && ahead.known >> n & 1)
+		return ahead.at[n] + ((i->op & 0x0f800000) == 0x05800000 ? i->op & 0xfff : 0);
+	if (!i->memory && (i->op & 0x0fe00000) == 0x02800000 && !i->cond && ahead.known >> n & 1) {
+		ahead.at[d] = ahead.at[n] + ror(imm, by);
+		ahead.known |= 1 << d;
+	} else {
+		ahead.known &= ~i->writes;
+	}
+	return 0;
+}
+
 static u32 compile_up_to(u32 key, unsigned limit)
 {
 	u32 pc = key & ~1u, s, end, had, words = 0;
 	unsigned run = 0;
 	u16 *start, *base;
-	bool closed = false;
+	bool closed = false, stores = false;
+	u32 stop = ~0u;
 	u8 live;
 
 	if (out + 4096 > (u16 *)(jit_arena + ARENA) || jit_counts.blocks > TAB / 2 ||
@@ -2127,6 +2163,7 @@ static u32 compile_up_to(u32 key, unsigned limit)
 		reset();
 	had = nloads;
 	thumb = key & 1;
+	ahead.known = 0;
 	for (count = 0; count < limit; ) {
 		struct insn *i = &ins[count++];
 
@@ -2146,6 +2183,15 @@ static u32 compile_up_to(u32 key, unsigned limit)
 			closed = true;	/* bne, beq: what follows may be data */
 			break;
 		}
+		if (ram_at(pc)) {
+			u32 w = thumb ? 0 : writes_at(i) & ~3u;
+
+			if (w >= pc && w < stop)
+				stop = w;
+			stores |= i->memory == 2;
+			if (pc >= stop || (stores && i->kind == BCC && i->target >= (key & ~1u) && i->target < pc))
+				break;	/* the same after a loop that stores: Golden Sun */
+		}
 		if (ram_at(pc) && !(pc & 0x7fff))
 			break;		/* where IWRAM starts again */
 	}
@@ -2153,9 +2199,10 @@ static u32 compile_up_to(u32 key, unsigned limit)
 	own = key & ~1u;
 	own_end = end;
 	switch (ins[count - 1].cond ? OP : ins[count - 1].kind) {
-	case INDIRECT: live = thumb ? 0 : ALL; break;
-	case BL: live = thumb ? 0 : wanted_at(ins[count - 1].target, thumb, 2); break;
+	case INDIRECT: live = tidy(key, thumb) && ins[count - 1].op != BX_PC ? 0 : ALL; break;
+	case BL: live = tidy(key, thumb) ? tidy_call(ins[count - 1].target) ? 0 : ALL : wanted_at(ins[count - 1].target, thumb, 2); break;
 	case B: live = wanted_at(ins[count - 1].target, thumb, 2); break;
+	case STEPX: live = ALL; break;	/* the interpreter wants them all, and may jump */
 	default: live = wanted_at(pc, thumb, 2);
 	}
 	if (closed)
@@ -2326,11 +2373,52 @@ static u32 slow_mode(u32 v)
 	return 0;
 }
 
+/* STM to video memory: tiles on their way in. Its cost has been paid */
+static bool store_tiles(u32 pc)
+{
+	u32 op, list, rn, n, a, end, off, v[16], k = 0;
+	bool up = true, pre = false, wback = true;
+
+	if (pc & 1) {
+		op = fetch16(pc & ~1u);
+		if (op >> 11 != 0x18)
+			return false;
+		list = op & 0xff;
+		rn = op >> 8 & 7;
+	} else {
+		op = fetch32(pc);
+		if ((op & 0x0e508000) != 0x08000000)
+			return false;
+		list = op & 0xffff;
+		rn = op >> 16 & 15;
+		up = op >> 23 & 1;
+		pre = op >> 24 & 1;
+		wback = op >> 21 & 1;
+	}
+	if (rn == 15 || !list || g.r[rn] >> 24 != 6 || (wback && (list >> rn & 1)))
+		return false;
+	n = __builtin_popcount(list);
+	end = up ? g.r[rn] + 4 * n : g.r[rn] - 4 * n;
+	a = ((up ? g.r[rn] : end) + (pre == up ? 4 : 0)) & ~3u;
+	off = a & 0x1ffff;
+	if (a >> 24 != 6 || off + 4 * n > 0x18000)
+		return false;
+	for (u32 r = 0; list; r++, list >>= 1)
+		if (list & 1)
+			v[k++] = g.r[r];
+	vram_words(off, v, n);
+	if (wback)
+		g.r[rn] = end;
+	return true;
+}
+
 /* One instruction, whose fixed cost has been paid already */
 static u32 slow_step(u32 pc)
 {
 	struct insn i;
 
+	if (store_tiles(pc))
+		return 0;
 	jit_counts.stepped++;
 	unbias();
 	flags_out();

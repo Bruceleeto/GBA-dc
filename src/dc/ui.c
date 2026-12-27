@@ -19,7 +19,7 @@ extern const u8 ui_raw[];
 
 enum { TW = 512, TH = 256 };
 enum { SMALL, BODY, BIG };
-#define Z_BACK	5500.0f		/* the game's nearest is 5000 */
+#define Z_BACK	5500.0f		/* the game is at 5000 */
 #define Z_UNDER	5400.0f
 #define Z_OVER	6000.0f
 
@@ -28,8 +28,9 @@ enum { SMALL, BODY, BIG };
 #define DIM	0xa79fd6
 
 const struct ui_size ui_sizes[] = {
-	{ "Sharp", 2, 2, 80, 80 },
-	{ "Stretched", 640 / 240.0f, 480 / 160.0f, 0, 0 },
+	{ "Sharp", 2, 2, 80, 80, false },
+	{ "Stretched", 640 / 240.0f, 480 / 160.0f, 0, 0, false },
+	{ "Smooth", 640 / 240.0f, 480 / 160.0f, 0, 0, true },
 };
 int ui_size;
 
@@ -405,7 +406,7 @@ static void controls(float in)
 			{ "R + X", 0x6d62a8, "Screenshot" }, { "L + X", 0x6d62a8, "Profile 10 seconds" },
 		}, {
 			{ "A", 0xd8342b, "Play or resume" }, { "B", 0x2b6fd8, "Back to game" }, { "X", 0xd9a514, "Back to game" },
-			{ "Y", 0x2f9e44, "Sharp or stretched" }, { "START", 0x6d62a8, "Restart the game" },
+			{ "Y", 0x2f9e44, "Screen size" }, { "START", 0x6d62a8, "Restart the game" },
 			{ "UP / DOWN", 0x6d62a8, "Choose" }, { "LEFT / RIGHT", 0x6d62a8, "Page" },
 			{ "L", 0x6d62a8, "Controls" }, { "R + X", 0x6d62a8, "Screenshot" },
 		},
@@ -484,13 +485,14 @@ void ui_over_game(const struct ui *what)
 	pvr_view.sy = v->sy + (4 / 3.0f - v->sy) * t;
 	pvr_view.left = v->left + (24 - v->left) * t;
 	pvr_view.top = v->top + (84 - v->top) * t;
+	pvr_view.smooth = t > 0 || v->smooth;
 	pvr_over = draw_menu;
 }
 
 void ui_frame(const struct ui *what)
 {
 	ui_over_game(what);
-	pvr_redraw(what->playing >= 0);
+	pvr_show(what->playing >= 0);
 }
 
 /* ---- over a game ---- */

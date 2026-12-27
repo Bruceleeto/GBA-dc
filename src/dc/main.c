@@ -91,6 +91,8 @@ static void draw_line(unsigned y)
 
 static u64 since;	/* the last report */
 
+static u32 since_frame;
+
 static void clear_report(void)
 {
 	sound_times = (struct sound_times){ 0 };
@@ -102,27 +104,34 @@ static void clear_report(void)
 	draw_us = 0;
 	pvr_waited = 0;
 	since = timer_us_gettime64();
+	since_frame = g.frames;
 }
 
-/* The last 60 frames */
+/* Since the last one: 60 frames, fewer after the menu or a screenshot */
 static void report(void)
 {
 	u64 n = timer_us_gettime64();
-	u32 all = (n - since) / 60, draw = draw_us / 60, wait = pvr_waited / 60;
+	u32 frames = g.frames - since_frame, all, draw, wait;
+
+	if (!frames)
+		return;
+	all = (n - since) / frames;
+	draw = draw_us / frames;
+	wait = pvr_waited / frames;
 
 	printf("frame %lu: %.1f fps, %lu us a frame: video %lu, waiting for the PVR %lu, the rest %lu%s\n",
 	       (unsigned long)g.frames, (double)(1e6f / all), (unsigned long)all,
 	       (unsigned long)(draw - wait), (unsigned long)wait, (unsigned long)(all - draw), pvr_missing ? " *" : "");
 	printf("    %lu interpreted a frame; %lu blocks, %lu KB made, %lu resets, %lu purges\n",
-	       (unsigned long)jit_counts.stepped / 60, (unsigned long)jit_counts.blocks,
+	       (unsigned long)jit_counts.stepped / frames, (unsigned long)jit_counts.blocks,
 	       (unsigned long)jit_counts.bytes / 1024, (unsigned long)jit_counts.resets,
 	       (unsigned long)jit_counts.purges);
 	printf("    PVR drawing %lu, longest %lu; longest CPU work %lu; late: %lu by the CPU, %lu by drawing\n",
-	       (unsigned long)pvr_times.drawing / 60, (unsigned long)pvr_times.drawing_max,
+	       (unsigned long)pvr_times.drawing / frames, (unsigned long)pvr_times.drawing_max,
 	       (unsigned long)pvr_times.work_max, (unsigned long)pvr_times.late_work,
 	       (unsigned long)pvr_times.late_drawing);
 	printf("    sound %lu, longest %lu; %lu Hz and %lu Hz, %lu queued, %lu restarts; tones %u %u %u %u\n",
-	       (unsigned long)sound_times.us / 60, (unsigned long)sound_times.longest,
+	       (unsigned long)sound_times.us / frames, (unsigned long)sound_times.longest,
 	       (unsigned long)sound_rate(0), (unsigned long)sound_rate(1),
 	       (unsigned long)sound_times.queued, (unsigned long)sound_times.restarts,
 	       snd.tone[0].level, snd.tone[1].level, snd.tone[2].level, snd.tone[3].level);

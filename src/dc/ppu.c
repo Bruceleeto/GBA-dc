@@ -9,6 +9,9 @@
  *  - Priority is depth. Colour 0 is dropped by the punch-through list's alpha test.
  *  - Blended layers go in the translucent list, back to front: colour x EVA + screen x EVB.
  *
+ * The GBA's 240x160 are drawn into a texture (screen) and that goes on the TV as one quad, any
+ * size: layers cost the same however big the picture is.
+ *
  * PVR palette: 0 BG 16-colour (every 16th entry clear), 256 BG 256-colour, 512 and 768 the
  * same for sprites. 16-colour tiles have their palette number put into the texels. */
 #include <math.h>
@@ -34,7 +37,7 @@ u64 timer_us_gettime64(void);	/* not in the PC headers */
 
 enum { BLOCK = 64 };
 
-struct ui_size pvr_view = { "", 2, 2, 80, 80 };
+struct ui_size pvr_view = { "", 2, 2, 80, 80, false };
 void (*pvr_over)(bool translucent);
 
 /* ---- what each line looked like ---- */
@@ -265,9 +268,9 @@ struct layer {
 };
 #define BIG 2
 static struct layer pool[8];
-static pvr_ptr_t sheet4, sheet8;
-static u32 synced4, synced8;
-static pvr_poly_hdr_t obj_hdr[17][2];	/* by palette; 16: 256 colours */
+static pvr_ptr_t sheet4, sheet8[2];	/* 256-colour sprites may start halfway into a tile: the second is for those */
+static u32 synced4, synced8[2];
+static pvr_poly_hdr_t obj_hdr[18][2];	/* by palette; 16, 17: 256 colours */
 static pvr_poly_hdr_t flat_hdr;
 
 static void make_hdr(pvr_poly_hdr_t *h, pvr_ptr_t tex, u32 fmt, u32 w, u32 hh)
@@ -475,7 +478,7 @@ static unsigned bg_kind(unsigned n, u16 disp)
 }
 
 /* The sheets: 32 x 32 tiles of 4bpp, 16 x 32 of 8bpp, in GBA order */
-static void sync_sheets(bool four, bool eight)
+static void sync_sheets(bool four, bool eight, bool half)
 {
 	const u32 *obj = (const u32 *)(g.vram + 0x10000);
 
@@ -511,14 +514,21 @@ static void sync_sheets(bool four, bool eight)
 		}
 		synced4 = video_time;
 	}
-	if (eight && synced8 != video_time) {
-		for (u32 t = 0; t < 512; t++)
-			if (!(t & 31) && !block_newer(0x20 + t / 32, synced8))
+	for (u32 odd = 0; odd < 2; odd++) {
+		u32 since = synced8[odd];
+
+		if (!(odd ? half : eight) || since == video_time)
+			continue;
+		for (u32 t = 0; t < 512; t++) {
+			u32 unit = t * 2 + odd, b = t / 32;
+
+			if (!(t & 31) && !block_newer(0x20 + b, since) && !(odd && block_newer(0x20 + (b + 1) % 16, since)))
 				t += 31;
-			else if (newer(0x800 + t * 2, synced8) || newer(0x801 + t * 2, synced8))
-				put_tile8(texel(sheet8, tile_at(t & 15, t >> 4, 16, 32) * BLOCK),
-					  (const u8 *)(obj + t * 16), 8, 0);
-		synced8 = video_time;
+			else if (newer(0x800 + unit, since) || newer(0x800 + (unit + 1) % 1024, since))
+				put_tile8(texel(sheet8[odd], tile_at(t & 15, t >> 4, 16, 32) * BLOCK),
+					  (const u8 *)(obj + unit * 8), 8, 0);
+		}
+		synced8[odd] = video_time;
 	}
 }
 
@@ -568,8 +578,8 @@ static inline void vertex(const struct point *p, float z, const struct look *k, 
 	pvr_vertex_t *d = pvr_dr_target();
 
 	d->flags = end ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
-	d->x = p->x * pvr_view.sx + pvr_view.left;
-	d->y = p->y * pvr_view.sy + pvr_view.top;
+	d->x = p->x;
+	d->y = p->y;
 	d->z = z;
 	d->u = p->u;
 	d->v = p->v;
@@ -660,9 +670,13 @@ static void inside(s32 r, s32 p, s32 size, s32 *x0, s32 *x1)
 		*x1 = (size - 1 - r) / p + 1;
 }
 
-/* The GBA samples at the pixel's corner. Of our two samples per pixel one has to land there: the first,
- * or the last if the texture runs backwards, so that both stay in the same texel */
-static float nudge(s32 p, s32 q) { return (abs(p) > abs(q) ? p : q) < 0 ? -0.75f : -0.25f; }
+/* The GBA samples at the pixel's corner, the PVR in its middle, so step back half a pixel. That is right on
+ * a texel's edge: when nothing is scaled, go for the texel's middle instead */
+static float nudge(s32 p, s32 q) { return q || abs(p) != 256 ? -0.5f : p > 0 ? 0 : -1; }
+
+#ifndef EDGE
+#define EDGE 3.0f	/* and well off the edge, in 256ths of a texel: the PVR rounds a little */
+#endif
 
 static void draw_affine(const struct layer *l, unsigned n, unsigned kind, unsigned y, unsigned end, float z,
 			const struct span *s, const struct look *k)
@@ -672,8 +686,8 @@ static void draw_affine(const struct layer *l, unsigned n, unsigned kind, unsign
 	bool wrap = kind == AFFINE && L(y, BG0CNT + n * 2) & 0x2000;
 	s32 w = (kind == MODE5 ? 160 : kind == AFFINE ? l->w : 240) << 8;
 	s32 h = (kind == MODE5 ? 128 : kind == AFFINE ? l->h : 160) << 8;
-	float iw = 1.0f / (l->w * 256), ih = 1.0f / (l->h * 256), across = nudge(pa, pc), down = nudge(pb, pd);
-	float eu = pa * across + 0.5f, ev = pc * across + 0.5f;
+	float iw = 1.0f / (l->w * 256), ih = 1.0f / (l->h * 256), across = nudge(pa, pc), down = nudge(pd, pb);
+	float eu = pa * across + EDGE, ev = pc * across + EDGE;
 
 	while (y < end) {
 		unsigned y1 = end;
@@ -815,7 +829,7 @@ struct sprite {
 	bool affine;
 	u16 a1;
 	float inv[4];		/* screen from texture */
-	float shift_x, shift_y;
+	float edge;		/* as nudge() and EDGE do for backgrounds */
 };
 
 /* A w x h piece of a sprite at (px, py) in it, from (u, v) in its sheet */
@@ -856,10 +870,10 @@ static void draw_piece(const struct sprite *s, s32 px, s32 py, s32 w, s32 h, s32
 	}
 	for (unsigned i = 0; i < 4; i++) {
 		s32 cx = i == 1 || i == 2 ? w : 0, cy = i >= 2 ? h : 0;
-		float tx = px + cx - s->w / 2, ty = py + cy - s->h / 2;
+		float tx = px + cx - s->w / 2 - s->edge, ty = py + cy - s->h / 2 - s->edge;
 
-		p[i] = (struct point){ s->x + s->bw / 2 + s->shift_x + s->inv[0] * tx + s->inv[1] * ty,
-				       s->y + s->bh / 2 + s->shift_y + s->inv[2] * tx + s->inv[3] * ty,
+		p[i] = (struct point){ s->x + s->bw / 2 + 0.5f + s->inv[0] * tx + s->inv[1] * ty,
+				       s->y + s->bh / 2 + 0.5f + s->inv[2] * tx + s->inv[3] * ty,
 				       (u + cx) * iu, (v + cy) * iv };
 	}
 	/* never outside its box, or the region */
@@ -916,9 +930,7 @@ static void draw_sprite(unsigned i)
 		s.inv[1] = -b * det;
 		s.inv[2] = -c * det;
 		s.inv[3] = a * det;
-		/* samples round down in the sprite, so a mirrored one sits a pixel over */
-		s.shift_x = (fabsf(a) > fabsf(c) ? a : c) < 0;
-		s.shift_y = (fabsf(d) > fabsf(b) ? d : b) < 0;
+		s.edge = !b && !c && fabsf(a) == 256 && fabsf(d) == 256 ? 0.5f : 0.02f;
 	}
 
 	for (unsigned n = 0; n < nregions; n++) {
@@ -926,6 +938,7 @@ static void draw_sprite(unsigned i)
 		u16 disp = L(r->y, DISPCNT);
 		u32 stride = disp & 0x40 ? (u32)s.w >> 3 << deep : 32, wide = s.w >> 3 << deep;
 		float iu = deep ? 1 / 128.0f : 1 / 256.0f, iv = 1 / 256.0f;
+		u32 odd = deep && disp & 0x40 ? tile & 1 : 0, first = deep ? tile & ~1u : tile;
 		struct look k;
 
 		if (s.y >= r->y1 || s.y + s.bh <= r->y0 || s.x >= r->x1 || s.x + s.bw <= r->x0)
@@ -936,14 +949,14 @@ static void draw_sprite(unsigned i)
 		obj_blends |= k.tr;
 		if (k.tr != pass)
 			continue;
-		send_hdr(&obj_hdr[deep ? 16 : a2 >> 12][pass]);
-		if (stride == 32 && (tile & 31) + wide <= 32 && (tile >> 5) + (s.h >> 3) <= 32) {
-			draw_piece(&s, 0, 0, s.w, s.h, (tile & 31) >> deep << 3, tile >> 5 << 3, iu, iv, r, &k);
+		send_hdr(&obj_hdr[deep ? 16 + odd : a2 >> 12][pass]);
+		if (stride == 32 && (first & 31) + wide <= 32 && (first >> 5) + (s.h >> 3) <= 32) {
+			draw_piece(&s, 0, 0, s.w, s.h, (first & 31) >> deep << 3, first >> 5 << 3, iu, iv, r, &k);
 			continue;
 		}
 		for (s32 row = 0; row < s.h >> 3; row++)
 			for (u32 at = 0, len; at < wide; at += len) {
-				u32 t = (tile + row * stride + at) & 0x3ff;
+				u32 t = (first + row * stride + at) & 0x3ff;
 
 				len = 32 - (t & 31);
 				if (len > wide - at)
@@ -976,7 +989,6 @@ static u32 faded(u32 c, const struct look *k)
 /* The colour behind everything, and a frame in front of whatever sticks out */
 static void draw_back(void)
 {
-	static const struct look black = { 0xff000000, 0, false };
 
 	send_hdr(&flat_hdr);
 	for (unsigned y = 0, end; y < 160; y = end) {
@@ -995,10 +1007,6 @@ static void draw_back(void)
 			quad(s[i].x0, y, s[i].x1, end, 0, 0, 0, 0, 0.5f, &k);
 		}
 	}
-	quad(-40, -40, 280, 0, 0, 0, 0, 0, 5000, &black);
-	quad(-40, 160, 280, 200, 0, 0, 0, 0, 5000, &black);
-	quad(-40, 0, 0, 160, 0, 0, 0, 0, 5000, &black);
-	quad(240, 0, 280, 160, 0, 0, 0, 0, 5000, &black);
 }
 
 static void draw_layers(void)
@@ -1017,7 +1025,7 @@ static void draw_layers(void)
 /* Bring every texture up to date before the first list opens */
 static void sync_all(void)
 {
-	bool four = false, eight = false;
+	bool four = false, eight = false, half = false;
 
 	obj_prios = 0;
 	obj_blends = false;
@@ -1040,15 +1048,18 @@ static void sync_all(void)
 
 		if ((a0 & 0x300) != 0x200) {
 			*(a0 & 0x2000 ? &eight : &four) = true;
+			half |= a0 & 0x2000 && g.oam[i * 4 + 2] & 1;
 			obj_prios |= 1 << (g.oam[i * 4 + 2] >> 10 & 3);
 		}
 	}
-	sync_sheets(four && nregions, eight && nregions);
+	sync_sheets(four && nregions, eight && nregions, half && nregions);
 	sq_unlock();
 }
 
 enum { VBLANK_US = 16683 };
-static u32 video_us;	/* from the wait to the end of the scene */
+static volatile u32 drawn_us;	/* the PVR, since last looked at */
+
+static u32 show_waited;		/* in between, for the scene that goes on the TV */
 
 /* Before the wait at from, after it at to: what took the time? */
 static void note_times(u64 from, u64 to)
@@ -1057,13 +1068,10 @@ static void note_times(u64 from, u64 to)
 	(void)from, (void)to;
 #else
 	static u64 resumed;
-	pvr_stats_t st;
-	u32 drawing, work = from - resumed;
+	u32 drawing, work = from - resumed - show_waited;
 
-	pvr_get_stats(&st);
-	drawing = st.rnd_last_time / 1000;
-	if (drawing > 1000000)		/* the first one has no start */
-		drawing = 0;
+	drawing = drawn_us;
+	drawn_us = 0;
 	pvr_times.drawing += drawing;
 	if (drawing > pvr_times.drawing_max)
 		pvr_times.drawing_max = drawing;
@@ -1072,55 +1080,82 @@ static void note_times(u64 from, u64 to)
 			pvr_times.work_max = work;
 		if (work > VBLANK_US)
 			pvr_times.late_work++;
-		else if (drawing + video_us > VBLANK_US)
+		else if (drawing > VBLANK_US)
 			pvr_times.late_drawing++;
 	}
 	resumed = to;
 #endif
 }
 
-void pvr_redraw(bool game)
+enum { SCREEN_W = 256 };	/* a texture's width. Columns from 240 aren't drawn */
+static pvr_ptr_t screen;
+static pvr_poly_hdr_t screen_hdr[2];	/* sharp, smooth */
+
+static u32 wait_ready(void)
 {
-	u64 t, from;
+	u64 t = timer_us_gettime64();
 
-	if (game) {
-		find_changes();
-		find_regions();
-	}
-	/* "Ready" is when the last frame starts being drawn. It reads the textures and the
-	 * palette as it goes, so they can't change until it is done. */
-	t = timer_us_gettime64();
 	pvr_wait_ready();
-	pvr_wait_render_done();
-	from = t;
-	t = timer_us_gettime64();
-	pvr_waited += t - from;
-	note_times(from, t);
-	if (game) {
-		sync_palette();
-		sync_all();
-	}
+	t = timer_us_gettime64() - t;
+	pvr_waited += t;
+	return t;
+}
 
-	PVR_SET(PVR_FB_CFG_2, PVR_GET(PVR_FB_CFG_2) & ~8);	/* no dithering */
+void pvr_show(bool game)
+{
+	const struct ui_size *v = &pvr_view;
+	const struct look plain = { 0xffffffff, 0, false };
+	/* smooth: not half way into the column and row past the end */
+	float in = v->smooth ? 0.5f : 0, x1 = 240 - in, y1 = 160 - in;
+
+	show_waited = wait_ready();
 	pvr_scene_begin();
-	last_hdr = NULL;
 	pvr_list_begin(PVR_LIST_OP_POLY);
-	if (game)
-		draw_back();
+	last_hdr = NULL;
+	if (game) {
+		send_hdr(&screen_hdr[v->smooth]);
+		quad(v->left, v->top, v->left + 240 * v->sx, v->top + 160 * v->sy, 0, 0, x1 / SCREEN_W, y1 / 256, 5000, &plain);
+	}
 	if (pvr_over)
 		pvr_over(false);
 	pvr_list_finish();
-	for (pass = 0; pass < 2; pass++) {
-		pvr_list_begin(pass ? PVR_LIST_TR_POLY : PVR_LIST_PT_POLY);
-		if (game)
-			draw_layers();
-		if (pass && pvr_over)
-			pvr_over(true);
+	if (pvr_over) {
+		pvr_list_begin(PVR_LIST_TR_POLY);
+		pvr_over(true);
 		pvr_list_finish();
 	}
 	pvr_scene_finish();
-	video_us = timer_us_gettime64() - t;
+}
+
+static void draw_frame(void)
+{
+	u64 t;
+
+	find_changes();
+	find_regions();
+	/* "Ready" is when the last scene, the one for the TV, starts being drawn. The one before, which reads the
+	 * textures and the palette, is done by then, and they can change. The next one into the texture
+	 * waits for the TV's by itself. */
+	t = timer_us_gettime64();
+	wait_ready();
+	note_times(t, timer_us_gettime64());
+	sync_palette();
+	sync_all();
+
+	PVR_SET(PVR_FB_CFG_2, PVR_GET(PVR_FB_CFG_2) & ~8);	/* no dithering */
+	pvr_scene_begin_rtt(screen, 240, 160, SCREEN_W);
+	last_hdr = NULL;
+	pvr_list_begin(PVR_LIST_OP_POLY);
+	draw_back();
+	pvr_list_finish();
+	for (pass = 0; pass < 2; pass++) {
+		pvr_list_begin(pass ? PVR_LIST_TR_POLY : PVR_LIST_PT_POLY);
+		draw_layers();
+		pvr_list_finish();
+	}
+	pvr_scene_finish();
 	video_time++;
+	pvr_show(true);
 }
 
 void pvr_line(unsigned y)
@@ -1128,7 +1163,7 @@ void pvr_line(unsigned y)
 	memcpy(lines[y].io, g.io, sizeof(lines[y].io));
 	memcpy(lines[y].ref, g.bg_ref, sizeof(lines[y].ref));
 	if (y == 159)
-		pvr_redraw(true);
+		draw_frame();
 }
 
 #ifndef PVRCHECK
@@ -1138,8 +1173,13 @@ static asic_evt_handler_entry_t kos_render_done;
 
 static void render_done(uint32_t code, void *data)
 {
+	pvr_stats_t st;
+
 	(void)data;
 	kos_render_done.hdl(code, kos_render_done.data);
+	pvr_get_stats(&st);
+	if (st.rnd_last_time < 1000000000)	/* the first one has no start */
+		drawn_us += st.rnd_last_time / 1000;
 	thd_schedule(true);
 }
 #endif
@@ -1179,14 +1219,25 @@ int pvr_start(void)
 			return -1;
 	}
 	sheet4 = pvr_mem_malloc(256 * 256 / 2);
-	sheet8 = pvr_mem_malloc(128 * 256);
-	if (!sheet4 || !sheet8)
+	sheet8[0] = pvr_mem_malloc(128 * 256);
+	sheet8[1] = pvr_mem_malloc(128 * 256);
+	if (!sheet4 || !sheet8[0] || !sheet8[1])
 		return -1;
 	for (int i = 0; i < 16; i++)
 		make_hdr(obj_hdr[i], sheet4, PVR_TXRFMT_PAL4BPP | PVR_TXRFMT_4BPP_PAL(32 + i), 256, 256);
-	make_hdr(obj_hdr[16], sheet8, PVR_TXRFMT_PAL8BPP | PVR_TXRFMT_8BPP_PAL(3), 128, 256);
+	for (int i = 0; i < 2; i++)
+		make_hdr(obj_hdr[16 + i], sheet8[i], PVR_TXRFMT_PAL8BPP | PVR_TXRFMT_8BPP_PAL(3), 128, 256);
 	pvr_poly_cxt_col(&c, PVR_LIST_OP_POLY);
 	c.gen.culling = PVR_CULLING_NONE;
 	pvr_poly_compile(&flat_hdr, &c);
+	if (!(screen = pvr_mem_malloc(SCREEN_W * 160 * 2)))
+		return -1;
+	for (int i = 0; i < 2; i++) {
+		pvr_poly_cxt_txr(&c, PVR_LIST_OP_POLY, PVR_TXRFMT_RGB565 | PVR_TXRFMT_NONTWIDDLED, SCREEN_W, 256, screen,
+				 i ? PVR_FILTER_BILINEAR : PVR_FILTER_NONE);
+		c.gen.culling = PVR_CULLING_NONE;
+		c.txr.env = PVR_TXRENV_REPLACE;
+		pvr_poly_compile(&screen_hdr[i], &c);
+	}
 	return 0;
 }

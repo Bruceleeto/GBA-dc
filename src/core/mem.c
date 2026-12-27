@@ -236,6 +236,38 @@ static void vram_write(u32 off, u32 v)
 	vram_touch(off);
 }
 
+/* The same for a run of words, which must not go round the end */
+void vram_words(u32 off, const u32 *s, unsigned n)
+{
+	for (; n; n--, s++, off += 4) {
+		u32 v = *s;
+
+		if (LD32(g.vram + off) == v)
+			continue;
+		ST32(g.vram + off, v);
+		if (off >= 0x10000)
+			ST32(g.vram + 0x8000 + off, v);
+		vram_touch(off);
+	}
+}
+
+static bool vram_copy(u32 dst, const u8 *s, u32 bytes)
+{
+	u32 off = vram_off(dst);
+
+	if (off + bytes > 0x18000)
+		return false;
+	if ((off | (uintptr_t)s) & 2)
+		for (u32 i = 0; i < bytes; i += 2)
+			vram_write(off + i, LD16(s + i));
+	else {
+		vram_words(off, (const u32 *)s, bytes / 4);
+		if (bytes & 2)
+			vram_write(off + bytes - 2, LD16(s + bytes - 2));
+	}
+	return true;
+}
+
 void wr8(u32 a, u32 v)
 {
 	v &= 0xff;
@@ -303,7 +335,8 @@ void wr32(u32 a, u32 v)
 			debug_write(a, v, 4);
 		}
 		break;
-	case 5: case 6: case 7:
+	case 6: vram_words(vram_off(a), &v, 1); break;
+	case 5: case 7:
 		wr16(a, v);
 		wr16(a + 2, v >> 16);
 		break;
@@ -339,8 +372,11 @@ static u8 *plain(u32 a, u32 bytes, bool write)
 bool mem_copy(u32 dst, u32 src, u32 bytes, unsigned unit)
 {
 	const u8 *s = plain(src, bytes, false);
-	u8 *d = plain(dst, bytes, true);
+	u8 *d;
 
+	if (s && dst >> 24 == 6)
+		return vram_copy(dst, s, bytes);
+	d = plain(dst, bytes, true);
 	if (!s || !d)
 		return false;
 	if (dst >> 24 < 4) {

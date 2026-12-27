@@ -23,9 +23,9 @@ struct ui {
 	int hour, minute;
 };
 enum { UI_ROWS = 11 };
-extern const struct ui_size { const char *name; float sx, sy, left, top; } ui_sizes[];
+extern const struct ui_size { const char *name; float sx, sy, left, top; bool smooth; } ui_sizes[];
 extern int ui_size;			/* how big a game is outside the menu */
-enum { UI_SIZES = 2 };
+enum { UI_SIZES = 3 };
 
 int ui_start(void);
 void ui_frame(const struct ui *u);	/* draws a whole frame, the stopped game in its window */
