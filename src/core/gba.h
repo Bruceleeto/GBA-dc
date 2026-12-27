@@ -169,6 +169,7 @@ void io_write(u32 off, u16 v, u16 mask);
 void io_update_waits(void);
 void dma_trigger(unsigned timing);
 void timer_events(void);
+void timer_catch_up(void);	/* the samples nobody was woken for */
 u32 timer_next(void);		/* cycles from now, or a lot */
 
 /* sound.c */

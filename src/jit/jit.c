@@ -127,6 +127,18 @@ static void mark(u32 word)
 	g.code_map[word >> 5] = 1;
 }
 
+static void mark_run(u32 word, u32 n)
+{
+	while (n) {
+		u32 bit = word & 31, some = 32 - bit < n ? 32 - bit : n;
+
+		code_bits[word >> 5] |= (some == 32 ? ~0u : (1u << some) - 1) << bit;
+		g.code_map[word >> 5] = 1;
+		word += some;
+		n -= some;
+	}
+}
+
 static const u32 *source(const struct ram_block *b) { return (u32 *)(uintptr_t)(b->code - WAY_OUT) - b->words; }
 
 /* The code itself stays: it may be running right now */
@@ -156,8 +168,7 @@ static void wake(struct ram_block *b)
 	code_sync(b->code, 4);
 	tab[s].key = b->key;
 	tab[s].code = b->code;
-	for (u32 i = 0; i < b->words; i++)
-		mark(b->word + i);
+	mark_run(b->word, b->words);
 #ifndef __DREAMCAST__
 	jit_keys[(b->code - at(jit_arena)) / 4] = b->key;
 #endif
@@ -233,8 +244,7 @@ static void rewritten(u32 off)
 			code_bits[k] = g.code_map[k] = 0;
 	for (u32 k = lo < 2 ? 0 : lo - 2; k <= hi; k++)
 		for (unsigned n = chain[k]; n; n = rams[n - 1].next)
-			for (u32 i = 0; i < rams[n - 1].words; i++)
-				mark(rams[n - 1].word + i);
+			mark_run(rams[n - 1].word, rams[n - 1].words);
 }
 
 /* ---- decoding ---- */
@@ -2452,8 +2462,7 @@ static u32 compile_up_to(u32 key, unsigned limit)
 		*b = (struct ram_block){ .key = key, .code = at(start), .first = *(u32 *)start, .word = from,
 					 .next = chain[from >> 5], .words = words, .awake = 1 };
 		chain[from >> 5] = nrams;
-		for (u32 i = 0; i < words; i++)
-			mark(from + i);
+		mark_run(from, words);
 	}
 	return at(start);
 }

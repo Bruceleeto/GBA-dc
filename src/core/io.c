@@ -86,6 +86,25 @@ static u32 timer_due(int i)
 	return t->start + ((0x10000 - t->count) << timer_shift[t->cnt & 3]);
 }
 
+/* How many times it can overflow and only move a sample along. The next one after that asks for more. */
+static u32 timer_quiet(int i)
+{
+	struct timer *t = &g.timer[i];
+	u16 h = IO(SOUNDCNT_H);
+	u32 n = 32;
+
+	if ((t->cnt & 0x40) || (timer_on(i + 1) && timer_chained(i + 1)) || !timer_feeds_sound(i) ||
+	    (0x10000u - t->reload) << timer_shift[t->cnt & 3] > 1 << 18)
+		return 0;
+	for (int f = 0; f < 2; f++)
+		if ((h & 0x0300 << 4 * f) && (h >> (10 + 4 * f) & 1) == i) {
+			u32 have = g.fifo[f].count > 17 ? g.fifo[f].count - 17 : 0;
+
+			n = have < n ? have : n;
+		}
+	return n;
+}
+
 static void dma_run(int i);
 
 static void fifo_tick(int i)
@@ -111,6 +130,7 @@ static void fifo_write(int i, u16 v, u16 mask)
 {
 	struct fifo *f = &g.fifo[i];
 
+	timer_catch_up();
 	for (int k = 0; k < 2; k++)
 		if ((mask >> 8 * k & 0xff) && f->count < 32)
 			f->data[(f->head + f->count++) & 31] = v >> 8 * k;
@@ -135,13 +155,30 @@ static void timer_overflow(int i)
 		timer_overflow(i + 1);
 }
 
+static bool in_events;
+
+void timer_catch_up(void)
+{
+	if (in_events)
+		return;
+	in_events = true;
+	for (int i = 0; i < 2; i++)
+		while (timer_watched(i) && (s32)(now() - timer_due(i)) >= 0 && timer_quiet(i)) {
+			g.timer[i].start = timer_due(i);
+			timer_overflow(i);
+		}
+	in_events = false;
+}
+
 void timer_events(void)
 {
+	in_events = true;
 	for (int i = 0; i < 4; i++)
 		while (timer_watched(i) && (s32)(now() - timer_due(i)) >= 0) {
 			g.timer[i].start = timer_due(i);
 			timer_overflow(i);
 		}
+	in_events = false;
 }
 
 u32 timer_next(void)
@@ -149,14 +186,23 @@ u32 timer_next(void)
 	u32 best = NEVER;
 
 	for (int i = 0; i < 4; i++)
-		if (timer_watched(i) && timer_due(i) - now() < best)
-			best = timer_due(i) - now();
+		if (timer_watched(i)) {
+			struct timer *t = &g.timer[i];
+			u32 at = timer_due(i) - now();
+
+			if (i < 2)
+				at += timer_quiet(i) * ((0x10000 - t->reload) << timer_shift[t->cnt & 3]);
+			if ((s32)at < 0)	/* DMA took a while */
+				at = 0;
+			best = at < best ? at : best;
+		}
 	return best;
 }
 
 /* Whether a timer is watched may be about to change: bring them all up to date */
 static void timers_sync(void)
 {
+	timer_catch_up();
 	g.timers_changed = 1;
 	for (int i = 0; i < 4; i++)
 		if (timer_on(i) && !timer_chained(i)) {
@@ -398,7 +444,12 @@ void io_write(u32 off, u16 v, u16 mask)
 		if (off & 2)
 			timer_control(i, ((g.timer[i].cnt & ~mask) | (v & mask)));
 		else
-			g.timer[i].reload = (g.timer[i].reload & ~mask) | (v & mask);
+		{
+			timer_catch_up();
+				g.timer[i].reload = (g.timer[i].reload & ~mask) | (v & mask);
+			g.timers_changed = 1;
+			poke();
+		}
 		return;
 	}
 	*p = v;

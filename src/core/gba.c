@@ -162,6 +162,7 @@ void gba_frame(void)
 		sched_run();
 		g.check = 0;
 	}
+	timer_catch_up();
 	sound_frame();
 }
 
