@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "prof.h"
+#include "sound.h"
 #include "jit/jit.h"
 
 #define SAMPLE_HZ 2000
@@ -81,6 +82,7 @@ static void print(void)
 {
 	unsigned n = 0, rare = 0;
 
+	sound_settle();
 	printf("prof: total %lu lost %lu\n", (unsigned long)total, (unsigned long)lost);
 	for (unsigned i = 0; i < HELD; i++)
 		printf("prof: %s: %lu a frame, of %lu cycles\n", held[i].name, (unsigned long)(got[i].events / SHARE),

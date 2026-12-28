@@ -52,30 +52,77 @@ static u32 pan_of(int side)
 	return side < 0 ? 0 : side > 0 ? 255 : 128;
 }
 
+/* Sound RAM is slow to write: the frame's pieces are gathered here and DMA takes them, one after another */
+#define LUMP	4096u
+static u8 held[2 * LUMP] __attribute__((aligned(32)));
+static u8 silence[LUMP] __attribute__((aligned(32)));
+static struct piece { const void *from; u32 to, n; } pieces[12];
+static u32 filled, npieces, piece;
+static volatile bool sending;
+static bool direct;	/* this frame goes the slow way: the DMA is still busy with the last */
+
+static void send_next(void *unused)
+{
+	(void)unused;
+	while (piece < npieces) {
+		const struct piece *p = &pieces[piece++];
+
+		if (!spu_dma_transfer((void *)p->from, p->to, p->n, 0, send_next, NULL))
+			return;
+		spu_memload_sq(p->to, (void *)p->from, p->n);
+	}
+	sending = false;
+}
+
+static void send_all(void)
+{
+	if (direct || !npieces)
+		return;
+	dcache_purge_range((uintptr_t)held, filled);
+	sending = true;
+	piece = 0;
+	send_next(NULL);
+}
+
+/* Before dcload, which uses the same bus without asking: wait for the DMA, but not for ever */
+void sound_settle(void)
+{
+	u64 t = timer_us_gettime64();
+
+	while (sending && timer_us_gettime64() - t < 5000)
+		;
+}
+
+static void load(u32 to, const void *from, u32 n)
+{
+	if (direct || npieces == sizeof(pieces) / sizeof(*pieces))
+		spu_memload_sq(to, (void *)from, n);
+	else
+		pieces[npieces++] = (struct piece){ from, to, n };
+}
+
 /* The GBA holds each sample until the next; the AICA draws a line between them, which dulls what is
  * played as slowly as games do. Sent several times over, a sample is held there too, but for a short
- * slope. n is a multiple of 32 */
-static void load(u32 to, const s8 *from, u32 n, u32 times)
+ * slope. n is a multiple of 32, and n * times at most LUMP */
+static void load_held(u32 to, const s8 *from, u32 n, u32 times)
 {
-	static u32 held[128] __attribute__((aligned(32)));
+	static u32 spare[LUMP / 4] __attribute__((aligned(32)));
+	bool room = !direct && filled + n * times <= sizeof(held);
+	u32 *h = room ? (u32 *)(held + filled) : spare;
 
-	if (times == 1) {
-		spu_memload_sq(to, (void *)from, n);
-		return;
-	}
-	while (n) {
-		u32 some = n < sizeof(held) / times ? n : sizeof(held) / times;
-
-		if (times == 4)
-			for (u32 k = 0; k < some; k++)
-				held[k] = (u8)from[k] * 0x01010101u;
-		else
-			for (u32 k = 0; k < some; k += 2)
-				held[k / 2] = (u8)from[k] * 0x0101u | (u8)from[k + 1] * 0x01010000u;
-		spu_memload_sq(to, held, some * times);
-		to += some * times;
-		from += some;
-		n -= some;
+	if (times == 4)
+		for (u32 k = 0; k < n; k++)
+			h[k] = (u8)from[k] * 0x01010101u;
+	else if (times == 2)
+		for (u32 k = 0; k < n; k += 2)
+			h[k / 2] = (u8)from[k] * 0x0101u | (u8)from[k + 1] * 0x01010000u;
+	else
+		memcpy(h, from, n);
+	if (room) {
+		filled += n * times;
+		load(to, h, n * times);
+	} else {
+		spu_memload_sq(to, h, n * times);
 	}
 }
 
@@ -112,18 +159,19 @@ static void play_stream(int i)
 		}
 		while (made - s->sent >= 32) {
 			u32 n = (made - s->sent) & ~31u, from = s->sent & (SND_RING - 1);
-			u32 quiet = (s->at + RING / 2) & (RING - 1);
+			u32 was = s->at;
 
 			if (n > SND_RING - from)
 				n = SND_RING - from;
 			if (n * times > RING - s->at)
 				n = (RING - s->at) / times;
-			if (n * times > RING - quiet)
-				n = (RING - quiet) / times;
-			load(s->ram + s->at, snd.ring[i] + from, n, times);
-			spu_memset_sq(s->ram + quiet, 0, n * times);	/* if we fall behind: silence, not an echo */
+			if (n * times > LUMP)
+				n = LUMP / times;
+			load_held(s->ram + s->at, snd.ring[i] + from, n, times);
 			s->sent += n;
 			s->at = (s->at + n * times) & (RING - 1);
+			if ((s->at ^ was) & -LUMP)	/* if we fall behind: silence, not an echo */
+				load(s->ram + ((s->at + RING / 2) & (RING - LUMP)), silence, LUMP);
 		}
 		/* The TV is 1/400 faster than a GBA, and frames can be late: lean on the pitch, slowly and by
 		 * 1/2% at most, or 2% if it is about to run dry */
@@ -207,10 +255,14 @@ void sound_play(void)
 {
 	u64 t = timer_us_gettime64();
 
+	direct = sending;
+	if (!direct)
+		filled = npieces = 0;
 	for (int i = 0; i < 2; i++)
 		play_stream(i);
 	for (int i = 0; i < 4; i++)
 		play_tone(i);
+	send_all();
 	t = timer_us_gettime64() - t;
 	sound_times.us += t;
 	if (t > sound_times.longest)
@@ -219,6 +271,7 @@ void sound_play(void)
 
 void sound_pause(void)
 {
+	sound_settle();
 	for (int i = 0; i < 6; i++)
 		command(i, AICA_CH_CMD_UPDATE | AICA_CH_UPDATE_SET_VOL, 0, 0, 0, 0, 0);
 	for (int i = 0; i < 2; i++)
@@ -232,6 +285,7 @@ int sound_start(void)
 	static s8 noise[32768] __attribute__((aligned(32)));
 	u32 ram;
 
+	dcache_purge_range((uintptr_t)silence, sizeof(silence));
 	if (snd_init() < 0 || !(ram = snd_mem_malloc(2 * RING + 64 + 6 * (SHAPE + 32) + 2 * 32768)))
 		return -1;
 	for (int i = 0; i < 2; i++, ram += RING + 32) {

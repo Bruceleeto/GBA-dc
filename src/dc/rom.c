@@ -9,6 +9,7 @@
 #include <strings.h>
 #include <unistd.h>
 #include "rom.h"
+#include "sound.h"
 
 #define KEEP (1088 * 1024)	/* for everybody else: a screenshot takes 900 KB */
 
@@ -39,6 +40,7 @@ void rom_read_page(u32 page, u8 *to)
 	u32 at = page * ROM_PAGE, n = rom.size - at < ROM_PAGE ? rom.size - at : ROM_PAGE;
 	u64 t = timer_us_gettime64();
 
+	sound_settle();
 	for (int tries = 0; fs_seek(file, at, SEEK_SET) != (off_t)at || read_all(file, to, n); tries++) {
 		printf("rom: can't read page %lu\n", (unsigned long)page);
 		if (tries == 5)

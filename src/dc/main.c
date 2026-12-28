@@ -117,6 +117,7 @@ static void report(void)
 
 	if (!frames)
 		return;
+	sound_settle();
 	all = (n - since) / frames;
 	draw = draw_us / frames;
 	wait = pvr_waited / frames;
@@ -226,6 +227,7 @@ int main(void)
 		skip = skip_next();
 		prof_frame();
 		if (new & K_X && !(keys & K_L)) {
+			sound_settle();
 			take_shot();
 			clear_report();
 		}
