@@ -44,8 +44,13 @@ void (*pvr_over)(bool translucent);
 
 /* ---- what each line looked like ---- */
 
-#define L(y, reg) (lines[y].io[(reg) >> 1])
-static struct line lines[160];
+/* Most lines have the same registers as the one above and share its copy: one for each would
+ * fill the whole data cache */
+#define L(y, reg) (looks[look_of[y]].io[(reg) >> 1])
+static union look_regs { u16 io[0x2c]; u32 w[0x2c / 2]; } looks[160];
+static u8 look_of[160];
+static unsigned nlooks;
+static s32 refs[160][2][2];
 static u16 backs[160];	/* palette entry 0, behind it all: games draw skies by changing it line by line */
 
 /* What differs from the line above. BG n: CH_BG << n, and CH_AFF << (n - 2) */
@@ -72,28 +77,31 @@ static void find_changes(void)
 {
 	changed[0] = 0xffff;
 	for (unsigned y = 1; y < 160; y++) {
+		bool same = look_of[y] == look_of[y - 1];
 		u16 c = 0;
 
-		if (differ(y, DISPCNT, 2))
-			c |= CH_DISP;
 		if (backs[y] != backs[y - 1])
 			c |= CH_BACK;
-		if (differ(y, WIN0H, 12))
-			c |= CH_WIN;
+		if (!same) {
+			if (differ(y, DISPCNT, 2))
+				c |= CH_DISP;
+			if (differ(y, WIN0H, 12))
+				c |= CH_WIN;
+			if (differ(y, BLDCNT, 6))
+				c |= CH_BLEND;
+			for (int n = 0; n < 4; n++)
+				if (differ(y, BG0CNT + n * 2, 2) || differ(y, BG0HOFS + n * 4, 4))
+					c |= CH_BG << n;
+		}
 		for (int i = 0; i < 2; i++)
 			if (L(y, DISPCNT) >> (13 + i) & 1 &&
 			    in_range(y, L(y, WIN0V + i * 2)) != in_range(y - 1, L(y, WIN0V + i * 2)))
 				c |= CH_WIN;
-		if (differ(y, BLDCNT, 6))
-			c |= CH_BLEND;
-		for (int n = 0; n < 4; n++)
-			if (differ(y, BG0CNT + n * 2, 2) || differ(y, BG0HOFS + n * 4, 4))
-				c |= CH_BG << n;
 		for (int i = 0; i < 2; i++) {
-			const s32 *r = lines[y].ref[i], *q = lines[y - 1].ref[i];
+			const s32 *r = refs[y][i], *q = refs[y - 1][i];
 			const s16 *m = (const s16 *)&L(y, BG2PA + i * 16);
 
-			if (differ(y, BG2PA + i * 16, 8) || r[0] != q[0] + m[1] || r[1] != q[1] + m[3])
+			if ((!same && differ(y, BG2PA + i * 16, 8)) || r[0] != q[0] + m[1] || r[1] != q[1] + m[3])
 				c |= CH_AFF << i;
 		}
 		changed[y] = c;
@@ -705,7 +713,7 @@ static void draw_affine(const struct layer *l, unsigned n, unsigned kind, unsign
 
 	while (y < end) {
 		unsigned y1 = end;
-		s32 rx = lines[y].ref[n - 2][0], ry = lines[y].ref[n - 2][1], x0 = s->x0, x1 = s->x1;
+		s32 rx = refs[y][n - 2][0], ry = refs[y][n - 2][1], x0 = s->x0, x1 = s->x1;
 		float u0, u1, v0, v1, du, dv;
 
 		if (wrap) {
@@ -1238,12 +1246,35 @@ static void draw_frame(void)
 
 bool pvr_skip;
 
+/* Which copy has the registers as they are now */
+static unsigned look_now(void)
+{
+	const u32 *now = (const u32 *)g.io;
+	union look_regs *l = &looks[nlooks - 1];
+
+	if (nlooks) {
+		u32 d = now[0] ^ l->w[0];
+
+		for (unsigned i = 2; i < 0x2c / 2; i++)		/* 1 is DISPSTAT and VCOUNT */
+			d |= now[i] ^ l->w[i];
+		if (!d)
+			return nlooks - 1;
+	}
+	if (nlooks < 160)
+		l = &looks[nlooks++];
+	memcpy(l, now, sizeof(*l));
+	return nlooks - 1;
+}
+
 void pvr_line(unsigned y)
 {
 	if (pvr_skip)
 		return;
-	memcpy(lines[y].io, g.io, sizeof(lines[y].io));
-	memcpy(lines[y].ref, g.bg_ref, sizeof(lines[y].ref));
+	if (!y)
+		nlooks = 0;
+	look_of[y] = look_now();
+	for (int i = 0; i < 4; i++)
+		refs[y][i >> 1][i & 1] = g.bg_ref[i >> 1][i & 1];
 	backs[y] = g.pal[0];
 	if (y == 159)
 		draw_frame();
@@ -1274,7 +1305,15 @@ int pvr_save(const char *path)
 
 	if (!f)
 		return -1;
-	ok = fwrite(lines, sizeof(lines), 1, f) && fwrite(g.vram, sizeof(g.vram), 1, f) &&
+	ok = true;
+	for (unsigned y = 0; y < 160; y++) {
+		struct line l;
+
+		memcpy(l.io, &looks[look_of[y]], sizeof(l.io));
+		memcpy(l.ref, refs[y], sizeof(l.ref));
+		ok &= fwrite(&l, sizeof(l), 1, f) == 1;
+	}
+	ok = ok && fwrite(g.vram, sizeof(g.vram), 1, f) &&
 	     fwrite(g.pal, sizeof(g.pal), 1, f) && fwrite(g.oam, sizeof(g.oam), 1, f) &&
 	     fwrite(backs, sizeof(backs), 1, f);
 	return fclose(f) || !ok ? -1 : 0;

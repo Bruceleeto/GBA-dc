@@ -23,6 +23,8 @@ static struct shared {
 	volatile bool bad;
 	u32 bad_key;
 	u64 insns, thumb;	/* what the game ran */
+	u32 lines[160];		/* what a renderer would have noted at each */
+	u32 stamps[sizeof(g.vram_stamp) / 4], blocks[sizeof(g.vram_block) / 4];
 	struct gba state;	/* the recompiler's, once a frame has gone wrong */
 	volatile bool want_state, have_state;
 } *sh;
@@ -195,6 +197,16 @@ static void show_area(int i)
 	exit(1);
 }
 
+static u32 lines[160], lines_off;
+
+static void note_line(unsigned y)
+{
+	u32 c = crc32(0, (u8 *)&g.io[4], 0x50);
+
+	c = crc32(c, (u8 *)g.bg_ref, sizeof(g.bg_ref));
+	lines[y] = crc32(c, (u8 *)g.pal, 2);
+}
+
 static void sums(u32 *s)
 {
 	s[0] = crc32(0, g.iwram, sizeof(g.iwram));
@@ -204,9 +216,16 @@ static void sums(u32 *s)
 	s[4] = crc32(0, (u8 *)g.pal, sizeof(g.pal));
 	s[5] = crc32(0, (u8 *)g.oam, sizeof(g.oam));
 	s[6] = crc32(0, g.save, sizeof(g.save));
-	s[7] = crc32(0, (u8 *)g.vram_stamp, sizeof(g.vram_stamp));
-	s[8] = crc32(0, (u8 *)g.vram_block, sizeof(g.vram_block));
 	video_time++;		/* as a renderer would */
+}
+
+/* Compiled code may say video memory changed where it was only written, but must not miss a change */
+static bool missed(const u32 *stamps, const u32 *should_be, u32 n)
+{
+	for (u32 i = 0; i < n; i++)
+		if ((s32)(stamps[i] - should_be[i]) < 0)
+			return true;
+	return false;
 }
 
 void jitcheck_frame(void)
@@ -216,6 +235,9 @@ void jitcheck_frame(void)
 
 	sums(mine.r);
 	if (!reference) {
+		memcpy(sh->lines, lines, sizeof(lines));
+		memcpy(sh->stamps, g.vram_stamp, sizeof(sh->stamps));
+		memcpy(sh->blocks, g.vram_block, sizeof(sh->blocks));
 		push(&mine);
 		while (sh->put != sh->got)	/* frames end together */
 			if (sh->bad) {
@@ -232,13 +254,24 @@ void jitcheck_frame(void)
 	e = next(false);
 	if (e->key)
 		report(e, "a block too many");
-	for (int i = 0; i < 9; i++)
+	for (int i = 0; i < 7; i++)
 		if (e->r[i] != mine.r[i])
 			show_area(i);
+	if (missed(sh->stamps, g.vram_stamp, sizeof(sh->stamps) / 4))
+		show_area(7);
+	if (missed(sh->blocks, g.vram_block, sizeof(sh->blocks) / 4))
+		show_area(8);
+	for (int y = 0; y < 160; y++)
+		if (sh->lines[y] != lines[y]) {
+			if (lines_off++ < 5)
+				printf("line %d differs in frame %u\n", y, (unsigned)g.frames);
+		}
 	if (e->now != mine.now)
 		report(e, "time differs");
 	sh->got++;
 }
+
+static void watched_write(u32 off) { hdma_wrote(off >> 2, 1); }
 
 /* Call after gba_reset */
 void jitcheck_start(void)
@@ -253,8 +286,14 @@ void jitcheck_start(void)
 	parent = getpid();
 	if (!fork()) {
 		reference = true;
+		video_out = note_line;
+		if (!getenv("EAGER")) {	/* set: every line on time. Only for games that never look at VCOUNT mid-frame */
+			video_lazy = true;
+			code_written = watched_write;
+		}
 		return;
 	}
+	video_out = note_line;
 	jit_start();
 	sh4_counts.runtime_end = (uintptr_t)jit_arena + jit_counts.bytes;
 }
@@ -263,8 +302,11 @@ int jitcheck_end(u32 frames)
 {
 	int st = 1;
 
-	if (reference)
+	if (reference) {
+		printf("%u lines looked different\n", (unsigned)lines_off);
+		fflush(stdout);
 		exit(0);
+	}
 	wait(&st);
 	if (sh->bad)
 		give_up();

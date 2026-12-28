@@ -96,9 +96,9 @@ struct gba {
 	u32 wait_pc;		/* IntrWait in progress at this SWI, or 0 */
 	u8 booting;		/* a real BIOS is running, up to its jump into the game */
 
-	u16 io[0x200];
+	u16 io[0x200] __attribute__((aligned(32)));
 	u32 bios[0x200 / 4];
-	u8 code_map[(0x8000 + 0x40000) >> 7];	/* RAM that has been compiled, IWRAM first */
+	u8 code_map[(0x8000 + 0x40000) >> 7];	/* RAM whose writes matter, IWRAM first. 1: compiled; 2: read by DMA each line */
 	u8 iwram[0x8000] __attribute__((aligned(32)));
 	u8 ewram[0x40000] __attribute__((aligned(32)));
 	u8 vram[0x18000] __attribute__((aligned(32)));
@@ -133,6 +133,8 @@ void gba_reset(void);
 void gba_frame(void);
 void gba_keys(u16 pressed);	/* 1 = down, KEYINPUT's bit order */
 void sched_run(void);
+extern bool video_lazy;		/* do many lines at once, where it makes no difference. Needs the recompiler, which sees writes to RAM */
+void video_sync(void);		/* before changing, or reading, what they depend on or change */
 void video_look(void);		/* before reading DISPSTAT or VCOUNT */
 void video_plan(void);		/* after changing DISPSTAT */
 void irq_raise(u16 bits);
@@ -179,6 +181,9 @@ u32 io_read(u32 off);		/* halfword */
 void io_write(u32 off, u16 v, u16 mask);
 void io_update_waits(void);
 void dma_trigger(unsigned timing);
+bool hdma_quiet(void);		/* each line's DMA, if any, only changes how lines look */
+void hdma_watch(void);		/* look out for writes to what it is going to read */
+void hdma_wrote(u32 word, u32 n);	/* 32 words at most have been, from g.iwram */
 void timer_events(void);
 void timer_catch_up(void);	/* the samples nobody was woken for */
 u32 timer_next(void);		/* cycles from now, or a lot */

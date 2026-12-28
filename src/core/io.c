@@ -4,6 +4,7 @@
 
 #define NEVER 0x40000000u
 #define OPEN  0x10000u
+enum { HDMA_BYTES = 8 };	/* the most each line's DMA may move and still be left for later */
 
 /* Bits that read back. OPEN: nothing there, or write only. */
 static u32 read_mask(u32 off)
@@ -228,6 +229,98 @@ static void timer_control(int i, u16 v)
 
 /* ---- DMA ---- */
 
+/* Each line's DMA is quiet if all it can do is change how the lines after look: colours, scrolling.
+ * Those cost no time here, so that many lines can be done at once */
+static bool quiet(int i)
+{
+	const u32 reg = DMA0SAD + i * 12;
+	u32 dst = g.dma[i].dst, src = g.dma[i].src >> 24, bytes = IO(reg + 8) << (IO(reg + 10) & 0x0400 ? 2 : 1);
+	u16 cnt = IO(reg + 10);
+
+	if ((cnt & 0xf180) != 0xa000 || !(cnt & 0x0200) || !bytes || bytes > HDMA_BYTES)	/* enabled, no interrupt, source going up */
+		return false;
+	if (src != 2 && src != 3 && !(src >= 8 && src < 13))
+		return false;
+	if (dst >> 24 == 5)
+		return (cnt >> 5 & 3) != 1;
+	return dst >> 24 == 4 && (cnt >> 5 & 3) > 1 && (dst & 0xffffff) >= 8 && (dst & 0xffffff) + bytes <= 0x58;
+}
+
+bool hdma_quiet(void)
+{
+	for (int i = 0; i < 4; i++)
+		if ((IO(DMA0SAD + i * 12 + 10) & 0xb000) == 0xa000 && !quiet(i))
+			return false;
+	return true;
+}
+
+/* What it has yet to read, as it was when lines were last caught up with: if the game changes
+ * some, the lines before that get the old. */
+static struct watch {
+	u32 off, bytes, mask;	/* from g.iwram; going round at mask */
+	u32 base;		/* where that memory starts */
+	u8 was[160 * HDMA_BYTES + 4] __attribute__((aligned(4)));
+} watch[4];
+
+static void watch_bits(const struct watch *w, bool on)
+{
+	for (u32 k = 0; w->bytes && k < w->bytes + 124; k += 128) {	/* the last too, wherever it starts */
+		u32 at = k < w->bytes ? k : w->bytes - 4;
+		u8 *m = &g.code_map[(w->base + ((w->off + at) & w->mask)) >> 7];
+
+		*m = on ? *m | 2 : *m & ~2;
+	}
+}
+
+void hdma_watch(void)
+{
+	for (int i = 0; i < 4; i++) {
+		watch_bits(&watch[i], false);
+		watch[i].bytes = 0;
+	}
+	for (int i = 0; i < 4; i++) {
+		const u32 reg = DMA0SAD + i * 12;
+		struct watch *w = &watch[i];
+		u32 src = g.dma[i].src;
+
+		if ((IO(reg + 10) & 0xb000) != 0xa000 || !quiet(i) || src >> 24 > 3)
+			continue;
+		w->mask = src >> 24 == 2 ? sizeof(g.ewram) - 1 : sizeof(g.iwram) - 1;
+		w->base = src >> 24 == 2 ? sizeof(g.iwram) : 0;
+		w->off = src & w->mask & ~3u;
+		w->bytes = 160 * (IO(reg + 8) << (IO(reg + 10) & 0x0400 ? 2 : 1)) + 4;
+		for (u32 k = 0; k < w->bytes; k += 4)
+			*(u32 *)(w->was + k) = *(u32 *)(g.iwram + w->base + ((w->off + k) & w->mask));
+		watch_bits(w, true);
+	}
+}
+
+static u32 *watched(struct watch *w, u32 word)
+{
+	u32 k = (word * 4 - w->base - w->off) & w->mask;
+
+	return word * 4 - w->base <= w->mask && k < w->bytes ? (u32 *)(w->was + k) : NULL;
+}
+
+void hdma_wrote(u32 word, u32 n)
+{
+	u32 *at = (u32 *)g.iwram + word, new[32], *was;
+
+	if ((s32)(now() - g.video_at) >= 0) {
+		memcpy(new, at, n * 4);
+		for (int i = 0; i < 4; i++)
+			for (u32 k = 0; watch[i].bytes && k < n; k++)
+				if ((was = watched(&watch[i], word + k)))
+					at[k] = *was;
+		video_sync();
+		memcpy(at, new, n * 4);
+	}
+	for (int i = 0; i < 4; i++)
+		for (u32 k = 0; watch[i].bytes && k < n; k++)
+			if ((was = watched(&watch[i], word + k)))
+				*was = at[k];
+}
+
 static void dma_run(int i)
 {
 	struct dma *d = &g.dma[i];
@@ -235,6 +328,7 @@ static void dma_run(int i)
 	u16 cnt = IO(reg + 10);
 	u32 n = IO(reg + 8), dst;
 	bool word = cnt & 0x0400, fifo = (i == 1 || i == 2) && (cnt & 0x3000) == 0x3000;
+	bool free = (cnt & 0x3000) == 0x2000 && quiet(i);
 	int src_mode = cnt >> 7 & 3, dst_mode = cnt >> 5 & 3, unit, ss, ds;
 
 	if (i < 3)
@@ -258,8 +352,18 @@ static void dma_run(int i)
 		eeprom_dma(dst, n);
 
 	g.in_dma = true;
-	g.left -= n * 2 + 2;
-	if (ss == unit && ds == unit && mem_copy(dst, d->src, n * unit, unit)) {
+	if (!free)
+		g.left -= n * 2 + 2;
+	if (free && n == 1 && !word && dst >> 24 == 5) {	/* a colour each line: skies */
+		u32 v = rd16(d->src);
+
+		g.pal[(dst & 0x3ff) >> 1] = v;
+		g.pal_stamp = video_time;
+		g.dma_bus = d->latch = v * 0x10001u;
+		d->src += ss;
+		dst += ds;
+		n = 0;
+	} else if (ss == unit && ds == unit && mem_copy(dst, d->src, n * unit, unit)) {
 		d->src += n * unit;
 		dst += n * unit;
 		d->latch = word ? rd32(d->src - 4) : rd16(d->src - 2) * 0x10001u;
@@ -287,7 +391,8 @@ static void dma_run(int i)
 		IO(reg + 10) &= 0x7fff;
 	if (cnt & 0x4000)
 		irq_raise(IRQ_DMA0 << i);
-	poke();
+	if (!free)
+		poke();
 }
 
 void dma_trigger(unsigned timing)
@@ -362,13 +467,18 @@ u32 io_read(u32 off)
 	}
 	if (off == DISPSTAT || off == VCOUNT)
 		video_look();
+	else if (off < 0x60)
+		video_sync();
 	return IO(off) & mask;
 }
 
 void io_write(u32 off, u16 v, u16 mask)
 {
-	u16 *p = &IO(off), old = *p;
+	u16 *p = &IO(off), old;
 
+	if (off < 0x60 || (off >= DMA0SAD && off < DMA0SAD + 48))
+		video_sync();		/* lines up to now had the old one */
+	old = *p;
 	v = (old & ~mask) | (v & mask);
 	if (off > VCOUNT && off < 0x60) {	/* video: many a line */
 		*p = v;
@@ -428,6 +538,7 @@ void io_write(u32 off, u16 v, u16 mask)
 	case POSTFLG:
 		if (mask & 0xff00) {	/* HALTCNT */
 			g.halted = 1;
+			g.edge = 1;	/* now: the next thing a real BIOS does is look for the interrupt it slept for */
 			poke();
 		}
 		return;
@@ -457,7 +568,15 @@ void io_write(u32 off, u16 v, u16 mask)
 	*p = v;
 	if (off >= 0x60 && off < 0xa0)
 		sound_write(off, old, mask);
-	if (off >= DMA0SAD && off < DMA0SAD + 48 && (off - DMA0SAD) % 12 == 10) {
-		dma_control((off - DMA0SAD) / 12, old, v);
+	if (off >= DMA0SAD && off < DMA0SAD + 48) {
+		int i = (off - DMA0SAD) / 12;
+		u16 *cnt = &IO(DMA0SAD + i * 12 + 10), was = p == cnt ? old : *cnt;
+
+		if (p == cnt)
+			dma_control(i, old, v);
+		if ((was & 0xb000) == 0xa000 || (*cnt & 0xb000) == 0xa000) {	/* each line's */
+			video_plan();
+			poke();
+		}
 	}
 }

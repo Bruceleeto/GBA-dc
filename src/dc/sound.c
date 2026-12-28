@@ -7,7 +7,7 @@
 #include <dc/sound/aica_comm.h>
 #include "sound.h"
 
-#define RING	8192u		/* in sound RAM, samples */
+#define RING	32768u		/* in sound RAM, samples */
 #define SHAPE	128u
 #define TOP	88200u		/* the fastest PCM voice */
 
@@ -16,6 +16,7 @@ struct sound_times sound_times;
 static struct stream {
 	u32 ram, sent, at;	/* samples taken from snd.ring; where the next goes */
 	u32 rate, vol, pan;
+	u32 times;		/* each sample is there this often */
 	s32 ahead;		/* smoothed, 1/16 samples */
 	bool running;
 } streams[2];
@@ -51,25 +52,59 @@ static u32 pan_of(int side)
 	return side < 0 ? 0 : side > 0 ? 255 : 128;
 }
 
+/* The GBA holds each sample until the next; the AICA draws a line between them, which dulls what is
+ * played as slowly as games do. Sent several times over, a sample is held there too, but for a short
+ * slope. n is a multiple of 32 */
+static void load(u32 to, const s8 *from, u32 n, u32 times)
+{
+	static u32 held[128] __attribute__((aligned(32)));
+
+	if (times == 1) {
+		spu_memload_sq(to, (void *)from, n);
+		return;
+	}
+	while (n) {
+		u32 some = n < sizeof(held) / times ? n : sizeof(held) / times;
+
+		if (times == 4)
+			for (u32 k = 0; k < some; k++)
+				held[k] = (u8)from[k] * 0x01010101u;
+		else
+			for (u32 k = 0; k < some; k += 2)
+				held[k / 2] = (u8)from[k] * 0x0101u | (u8)from[k + 1] * 0x01010000u;
+		spu_memload_sq(to, held, some * times);
+		to += some * times;
+		from += some;
+		n -= some;
+	}
+}
+
 static void play_stream(int i)
 {
 	struct stream *s = &streams[i];
 	u16 h = IO(SOUNDCNT_H) >> 4 * i;
 	u32 rate = sound_rate(i), vol, pan, made = snd.made[i], change = 0;
-	s32 target = rate / 20, ahead;
+	u32 times = rate <= TOP / 4 ? 4 : rate <= TOP / 2 ? 2 : 1;
+	s32 target, ahead, bend;
 
+	rate *= times;
+	target = rate / 20;
 	vol = !rate || made == s->sent ? 0 : IO(SOUNDCNT_H) >> (2 + i) & 1 ? 255 : 128;
 	pan = pan_of((h >> 8 & 1) - (h >> 9 & 1));
 	if (!vol) {
 		s->running = false;
 		s->sent = made & ~31u;
 	} else {
+		if (times != s->times) {	/* what is queued would play at the wrong speed */
+			s->times = times;
+			s->running = false;
+		}
 		ahead = (s->at - snd_get_pos(i)) & (RING - 1);
 		if (!s->running || ahead > (s32)RING / 2) {	/* it caught up with us, or is starting */
 			if (s->running)
 				sound_times.restarts++;
 			spu_memset_sq(s->ram, 0, RING);
-			s->at = (snd_get_pos(i) + target + 31) & (RING - 32);
+			s->at = (snd_get_pos(i) + target + 127) & (RING - 128);	/* 32 samples, 4 times */
 			s->ahead = target * 16;
 			s->running = true;
 			if (made - s->sent > SND_RING / 2)
@@ -81,25 +116,29 @@ static void play_stream(int i)
 
 			if (n > SND_RING - from)
 				n = SND_RING - from;
-			if (n > RING - s->at)
-				n = RING - s->at;
-			if (n > RING - quiet)
-				n = RING - quiet;
-			spu_memload_sq(s->ram + s->at, snd.ring[i] + from, n);
-			spu_memset_sq(s->ram + quiet, 0, n);	/* if we fall behind: silence, not an echo */
+			if (n * times > RING - s->at)
+				n = (RING - s->at) / times;
+			if (n * times > RING - quiet)
+				n = (RING - quiet) / times;
+			load(s->ram + s->at, snd.ring[i] + from, n, times);
+			spu_memset_sq(s->ram + quiet, 0, n * times);	/* if we fall behind: silence, not an echo */
 			s->sent += n;
-			s->at = (s->at + n) & (RING - 1);
+			s->at = (s->at + n * times) & (RING - 1);
 		}
-		/* Our frames, the timers and the AICA don't quite agree on time: lean on the pitch, 2% at most */
-		ahead = ((s->at - snd_get_pos(i)) & (RING - 1)) + (made - s->sent);
-		s->ahead += (ahead * 16 - s->ahead) / 8;
+		/* The TV is 1/400 faster than a GBA, and frames can be late: lean on the pitch, slowly and by
+		 * 1/2% at most, or 2% if it is about to run dry */
+		ahead = ((s->at - snd_get_pos(i)) & (RING - 1)) + (made - s->sent) * times;
+		s->ahead += (ahead * 16 - s->ahead) / 32;
 		ahead = s->ahead / 16 - target;
 		if (ahead > target)
 			ahead = target;
-		rate += (s32)(rate / 50) * ahead / target;
-		if (labs((s32)(rate - s->rate)) > (s32)(rate / 1000))
+		bend = (s32)(rate / 200) * ahead / target;
+		if (ahead < -target / 2)
+			bend += (s32)(rate * 3 / 100) * (ahead + target / 2) / target;
+		rate += rate / 400 + bend;
+		if (labs((s32)(rate - s->rate)) > (s32)(rate / 2000))
 			change |= AICA_CH_UPDATE_SET_FREQ;
-		sound_times.queued = s->ahead / 16;
+		sound_times.queued = s->ahead / 16 / times;
 	}
 	if (vol != s->vol)
 		change |= AICA_CH_UPDATE_SET_VOL;

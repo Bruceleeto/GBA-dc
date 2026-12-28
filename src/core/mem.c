@@ -261,7 +261,7 @@ u32 name(u32 a)									\
 	switch (a >> 24) {							\
 	case 2: return LD(g.ewram + (a & 0x3ffff));				\
 	case 3: return LD(g.iwram + (a & 0x7fff));				\
-	case 5: return LD((u8 *)g.pal + (a & 0x3ff));				\
+	case 5: video_sync(); return LD((u8 *)g.pal + (a & 0x3ff));		\
 	case 6: return LD(g.vram + vram_off(a));				\
 	case 7: return LD((u8 *)g.oam + (a & 0x3ff));				\
 	case 8: case 9: case 10: case 11: case 12: case 13:			\
@@ -346,6 +346,16 @@ static bool vram_copy(u32 dst, const u8 *s, u32 bytes)
 	return true;
 }
 
+static void pal_write(u32 a, u16 v)
+{
+	u32 i = (a & 0x3ff) >> 1;
+
+	if (!i)			/* the backdrop: many a line */
+		video_sync();
+	g.pal[i] = v;
+	g.pal_stamp = video_time;
+}
+
 void wr8(u32 a, u32 v)
 {
 	v &= 0xff;
@@ -359,7 +369,7 @@ void wr8(u32 a, u32 v)
 			debug_write(a, v, 1);
 		break;
 	/* No byte writes in video memory: the halfword gets it twice, sprites ignore it */
-	case 5: g.pal[(a & 0x3ff) >> 1] = v * 0x101; g.pal_stamp = video_time; break;
+	case 5: pal_write(a, v * 0x101); break;
 	case 6:
 		a = vram_off(a & ~1u);
 		if (a < ((IO(DISPCNT) & 7) >= 3 ? 0x14000 : 0x10000)) {
@@ -387,7 +397,7 @@ void wr16(u32 a, u32 v)
 		else
 			debug_write(a, v, 2);
 		break;
-	case 5: g.pal[(a & 0x3ff) >> 1] = v; g.pal_stamp = video_time; break;
+	case 5: pal_write(a, v); break;
 	case 6:
 		vram_write(vram_off(a), v);
 		break;

@@ -16,6 +16,7 @@
 
 #ifdef __DREAMCAST__
 #include <kos/cache.h>
+#include <kos/irq.h>
 #define code_sync(p, n) icache_sync_range((uintptr_t)(p), n)
 #define sh4_call(fn, arg) (((u32 (*)(u32))(uintptr_t)(fn))(arg))
 #else
@@ -27,8 +28,10 @@ enum {
 	RT_GBR, RT_FROM,	/* C's GBR; who asked to be linked */
 	RT_LINK, RT_EXIT, RT_DISPATCH, RT_STEP, RT_STEPX,
 	RT_R32, RT_R16, RT_R8, RT_R16S, RT_W32, RT_W16, RT_W8, RT_RANGER, RT_RANGEW, RT_STALE, RT_MODE, RT_PSR, RT_SWI,
-	RT_HASH, RT_RTAB, RT_WTAB, RT_RAM, RT_SMC, RT_N
+	RT_NEAR, RT_NEAR_END = RT_NEAR + 28,	/* 7 kinds of access, as from RT_R32 to RT_W8, by AREAS */
+	RT_HASH = RT_NEAR_END, RT_RTAB, RT_WTAB, RT_RAM, RT_SMC, RT_N
 };
+enum { EWRAM, IWRAM, ROM, VRAM, AREAS };
 enum { LEAVE_EXIT, LEAVE_LINK, LEAVE_DISPATCH, LEAVE_STEP, LEAVE_STALE };
 enum { R_LEFT = 13, R_G = 14, R_HOST = 15 };
 enum { AT_SP = 5, AT_LR = 6, AT_PC = 8, AT_LEFT = 9, AT_NZ = 10, AT_C = 11, AT_V = 12 };	/* off r14 */
@@ -95,11 +98,18 @@ static u32 slot_of(u32 key)
 
 static u32 find(u32 key) { return tab[slot_of(key)].code; }
 
+/* Compiled code's marks only: the others are for lines not drawn yet */
+static void unmark_all(void)
+{
+	for (u32 i = 0; i < sizeof(g.code_map); i++)
+		g.code_map[i] &= ~1;
+}
+
 static void reset(void)
 {
 	memset(tab, 0, sizeof(tab));
 	memset(hash, 0, sizeof(hash));
-	memset(g.code_map, 0, sizeof(g.code_map));
+	unmark_all();
 	memset(code_bits, 0, sizeof(code_bits));
 	memset(chain, 0, sizeof(chain));
 	memset(sleepers, 0, sizeof(sleepers));
@@ -124,7 +134,7 @@ static u32 word_of(u32 a) { return (ram_at(a) - g.iwram) >> 2; }
 static void mark(u32 word)
 {
 	code_bits[word >> 5] |= 1u << (word & 31);
-	g.code_map[word >> 5] = 1;
+	g.code_map[word >> 5] |= 1;
 }
 
 static void mark_run(u32 word, u32 n)
@@ -133,7 +143,7 @@ static void mark_run(u32 word, u32 n)
 		u32 bit = word & 31, some = 32 - bit < n ? 32 - bit : n;
 
 		code_bits[word >> 5] |= (some == 32 ? ~0u : (1u << some) - 1) << bit;
-		g.code_map[word >> 5] = 1;
+		g.code_map[word >> 5] |= 1;
 		word += some;
 		n -= some;
 	}
@@ -141,16 +151,43 @@ static void mark_run(u32 word, u32 n)
 
 static const u32 *source(const struct ram_block *b) { return (u32 *)(uintptr_t)(b->code - WAY_OUT) - b->words; }
 
-/* The code itself stays: it may be running right now */
+/* First instructions of blocks, changed. Leaving the cache to look after them costs more than
+ * the change does, so it is done for many at once */
+static u32 changed[32];
+static unsigned nchanged;
+static const void *forget;
+
+static void sync_changed(void)
+{
+#ifdef __DREAMCAST__
+	if (nchanged) {
+		irq_mask_t old = irq_disable();
+
+		((void (*)(u32 *, u32))((uintptr_t)forget | 0x20000000))(changed, nchanged);
+		irq_restore(old);
+	}
+#endif
+	nchanged = 0;
+}
+
+static void change(u32 code, u32 v)
+{
+	*(u32 *)(uintptr_t)code = v;
+#ifdef __DREAMCAST__
+	__asm__ volatile("ocbwb @%0" : : "r" (code) : "memory");
+#endif
+	changed[nchanged++] = 0xf0000000 | (code & 0x1fe0);	/* its line, in the instruction cache's address array */
+	if (nchanged == sizeof(changed) / sizeof(*changed))
+		sync_changed();
+}
+
+/* The code itself stays: it may be running right now. sync_changed() must follow */
 static void put_to_sleep(struct ram_block *b)
 {
 	struct hash *h = &hash[b->key >> 1 & (HASH - 1)];
-	u16 *p = (u16 *)(uintptr_t)b->code;
 
 	b->awake = 0;
-	p[0] = BRA | (-(WAY_OUT + 4) / 2 & 0xfff);
-	p[1] = NOP;
-	code_sync(p, 4);
+	change(b->code, (BRA | (-(WAY_OUT + 4) / 2 & 0xfff)) | (u32)NOP << 16);
 	tab[slot_of(b->key)].code = 0;
 	if (h->key == b->key)
 		h->key = 0;
@@ -164,14 +201,24 @@ static void wake(struct ram_block *b)
 	u32 s = slot_of(b->key);
 
 	b->awake = 1;
-	*(u32 *)(uintptr_t)b->code = b->first;
-	code_sync(b->code, 4);
+	change(b->code, b->first);
+	sync_changed();
 	tab[s].key = b->key;
 	tab[s].code = b->code;
 	mark_run(b->word, b->words);
 #ifndef __DREAMCAST__
 	jit_keys[(b->code - at(jit_arena)) / 4] = b->key;
 #endif
+}
+
+static bool as_compiled(const struct ram_block *b, const u32 *now)
+{
+	const u32 *was = source(b);
+
+	for (unsigned n = b->words; n; n--)
+		if (*was++ != *now++)
+			return false;
+	return true;
 }
 
 /* Have we compiled what is at key now? */
@@ -182,7 +229,7 @@ static u32 wake_up(u32 key)
 	for (u16 *at = &sleepers[BED(key)]; *at; at = &rams[*at - 1].next) {
 		struct ram_block *b = &rams[*at - 1];
 
-		if (b->key == key && !memcmp(source(b), g.iwram + word * 4, b->words * 4)) {
+		if (b->key == key && as_compiled(b, (const u32 *)g.iwram + word)) {
 			unsigned n = *at;
 
 			*at = b->next;
@@ -198,54 +245,72 @@ static u32 wake_up(u32 key)
 
 static unsigned times;
 
-/* The game wrote where code was compiled from */
-static void rewritten(u32 off)
+/* The game wrote n words, 32 at most, where there may be compiled code. The marks can say there is
+ * code where there no longer is any; finding that out here clears them. */
+static void rewritten_run(u32 word, u32 n)
 {
-	u32 word = off >> 2, c = word >> 5, lo = c, hi = c;
+	u32 c = word >> 5, last = (word + n - 1) >> 5, shift = word & 31, all = n == 32 ? ~0u : (1u << n) - 1;
+	u32 here = code_bits[c] & all << shift, after = last > c ? code_bits[last] & all >> (32 - shift) : 0, kept = 0;
+	const u32 *now = (u32 *)g.iwram + word;
 
-	if (!(code_bits[c] >> (word & 31) & 1))
+	if ((g.code_map[c] | g.code_map[last]) & 2)
+		hdma_wrote(word, n);
+	if (!(here | after))
 		return;
 	jit_counts.purges++;
-	if (!rewrites[c]) {	/* others may have looked at the flags it wants: start again, warned */
-		rewrites[c] = true;
+	if ((here && !rewrites[c]) || (after && !rewrites[last])) {
+		/* others may have looked at the flags it wants: start again, warned */
+		rewrites[c] |= here != 0;
+		rewrites[last] |= after != 0;
 		if (++times == 8)	/* it makes a habit of it */
 			memset(rewrites, true, sizeof(rewrites));
-		for (unsigned n = 0; n < nrams; n++)
-			if (rams[n].awake)
-				put_to_sleep(&rams[n]);
+		for (unsigned i = 0; i < nrams; i++)
+			if (rams[i].awake)
+				put_to_sleep(&rams[i]);
+		sync_changed();
 		nrams = 0;
 		memset(chain, 0, sizeof(chain));
 		memset(sleepers, 0, sizeof(sleepers));
-		memset(g.code_map, 0, sizeof(g.code_map));
+		unmark_all();
 		memset(code_bits, 0, sizeof(code_bits));
 		return;
 	}
-	for (u32 k = c < 2 ? 0 : c - 2; k <= c; k++)	/* MAX instructions reach no further */
+	for (u32 k = c < 2 ? 0 : c - 2; k <= last; k++)	/* MAX instructions reach no further */
 		for (u16 *at = &chain[k]; *at; ) {
-			unsigned n = *at;
-			struct ram_block *b = &rams[n - 1];
-			u32 last = (b->word + b->words - 1) >> 5;
+			unsigned i = *at;
+			struct ram_block *b = &rams[i - 1];
+			u32 from = b->word > word ? b->word - word : 0, to = b->word + b->words - word, w;
+			const u32 *was = source(b) - b->word + word;
 
-			if (word - b->word >= b->words ||
-			    source(b)[word - b->word] == ((u32 *)g.iwram)[word]) {
+			if ((s32)to <= 0 || from >= n) {
+				at = &b->next;
+				continue;
+			}
+			to = to < n ? to : n;
+			for (w = from; w < to && was[w] == now[w]; w++)
+				;
+			if (w == to) {
+				kept |= (to - from == 32 ? ~0u : (1u << (to - from)) - 1) << from;
 				at = &b->next;
 				continue;
 			}
 			put_to_sleep(b);
 			*at = b->next;
 			b->next = sleepers[BED(b->key)];
-			sleepers[BED(b->key)] = n;
-			lo = k < lo ? k : lo;
-			hi = last > hi ? last : hi;
+			sleepers[BED(b->key)] = i;
 		}
-	/* what is left there */
-	for (u32 k = lo; k <= hi; k++)
-		if (rewrites[k])
-			code_bits[k] = g.code_map[k] = 0;
-	for (u32 k = lo < 2 ? 0 : lo - 2; k <= hi; k++)
-		for (unsigned n = chain[k]; n; n = rams[n - 1].next)
-			mark_run(rams[n - 1].word, rams[n - 1].words);
+	sync_changed();
+	code_bits[c] &= ~(here & ~(kept << shift));
+	if (!code_bits[c])
+		g.code_map[c] &= ~1;
+	if (after) {
+		code_bits[last] &= ~(after & ~(kept >> (32 - shift)));
+		if (!code_bits[last])
+			g.code_map[last] &= ~1;
+	}
 }
+
+static void rewritten(u32 off) { rewritten_run(off >> 2, 1); }
 
 /* ---- decoding ---- */
 
@@ -514,6 +579,8 @@ static void decode_arm(struct insn *i, u32 pc)
 		}
 		/* fallthrough */
 	case 2:
+		if (g.booting && (op & 0x0ff00fff) == 0x05c00301)	/* HALTCNT: sleep right there */
+			goto odd;
 		i->reads |= 1 << rn;
 	transfer:
 		if (load)
@@ -627,6 +694,7 @@ static unsigned count;
 static bool thumb;		/* the block being compiled */
 static s32 pend;		/* cycles used but not yet taken off r13 */
 static u32 known, value[16];	/* registers holding a constant */
+static u8 area[16];		/* the top byte of the address a register probably holds, or 0 */
 static u32 learned;		/* those since it was last cleared */
 static struct { u32 v; u16 *at; } lits[256];
 static struct { u8 what; bool shrt; u32 key; u16 *from, *back; } stubs[128];
@@ -1225,12 +1293,45 @@ static void sum(const struct insn *i, int d, int a, int b, u32 k, bool sub, u8 k
 		E(STLD(d, AT_NZ, R_G));
 }
 
-/* how: as in Thumb's register-offset forms. */
-static void access(unsigned how, u32 pc)
+/* Same instruction, same memory, nearly always: guess which it is from what the registers held when this was
+ * compiled, for a shorter way there. If it is wrong that way leads on to the full one. */
+static void track(const struct insn *i)
+{
+	u8 from = 0;
+
+	for (unsigned r = 0; r < 15; r++)
+		if (i->reads >> r & 1 && area[r] > from)
+			from = area[r];
+	for (unsigned r = 0; r < 15; r++) {
+		if (known >> r & 1)
+			area[r] = value[r] >> 24;
+		else if (i->writes >> r & 1 && !i->memory)
+			area[r] = from;
+		else if (i->writes >> r & 1 && i->memory == 1 && !(i->reads >> r & 1 && i->writes & (i->writes - 1)))
+			area[r] = 0;		/* loaded, and not the pointer moving on */
+		if (area[r] > 9)
+			area[r] = 0;
+	}
+}
+
+static int near(int fn, unsigned rb, int rx)
+{
+	static const u8 which[10] = { [2] = EWRAM + 1, [3] = IWRAM + 1, [6] = VRAM + 1, [8] = ROM + 1, [9] = ROM + 1 };
+	unsigned a = rb < 15 ? which[area[rb]] : 0;
+	int n;
+
+	if (!a && rx >= 0 && rx < 15)
+		a = which[area[rx]];
+	n = RT_NEAR + (fn - RT_R32) * AREAS + a - 1;
+	return a && rt[n] ? n : fn;
+}
+
+/* how: as in Thumb's register-offset forms. rb and rx make the address */
+static void access(unsigned how, u32 pc, unsigned rb, int rx)
 {
 	static const u8 fn[8] = { RT_W32, RT_W16, RT_W8, RT_R8, RT_R32, RT_R16, RT_R8, RT_R16S };
 
-	call(fn[how]);
+	call(near(fn[how], rb, rx));
 	if (how >= 3)
 		loads[nloads++] = (at(out) - at(jit_arena)) / 2 << 8 | (pc - ins[0].pc) / 2;
 }
@@ -1291,7 +1392,7 @@ static void transfer(unsigned how, unsigned rd, unsigned rb, int rx, u32 off, u3
 	}
 	if (how < 3)
 		E(MOV(d, 3));
-	access(how, pc);
+	access(how, pc, rb, rx);
 	if (how == 3)
 		E(EXTSB(0, d));
 	else if (how == 7)
@@ -2003,7 +2104,7 @@ static bool arm_transfer(const struct insn *i)
 		if (!n)
 			put(0, rn);
 	}
-	access(how, i->pc);
+	access(how, i->pc, rn, off < 0 ? -1 : (int)(op & 15));
 	if (!load)
 		return true;
 	if (rd == 15) {
@@ -2036,7 +2137,7 @@ static bool arm_swap(const struct insn *i)
 	s = get(rn, 1, 0);
 	if (s != 1)
 		E(MOV(s, 1));
-	access(op >> 22 & 1 ? 6 : 4, i->pc);
+	access(op >> 22 & 1 ? 6 : 4, i->pc, rn, -1);
 	E(STLM(0, R_HOST));
 	s = get(rn, 1, 0);
 	if (s != 1)
@@ -2044,7 +2145,7 @@ static bool arm_swap(const struct insn *i)
 	s = get(rm, 3, 0);
 	if (s != 3)
 		E(MOV(s, 3));
-	access(op >> 22 & 1 ? 2 : 0, i->pc);
+	access(op >> 22 & 1 ? 2 : 0, i->pc, rn, -1);
 	E(LDLP(R_HOST, 0));
 	put(0, rd);
 	return true;
@@ -2429,12 +2530,15 @@ static u32 compile_up_to(u32 key, unsigned limit)
 		nloads = had;
 		nlits = nstubs = pend = known = 0;
 		too_far = false;
+		for (unsigned r = 0; r < 16; r++)
+			area[r] = r < 15 && g.r[r] >> 24 < 10 ? g.r[r] >> 24 : 0;
 		for (unsigned n = 0; n < count; n++) {
 			pend += g.cost_s[thumb][ins[n].pc >> 24 & 15];
 			if (thumb)
 				one(n);
 			else
 				arm_one(n);
+			track(&ins[n]);
 		}
 		if (closed)
 			;
@@ -2531,7 +2635,9 @@ WRITER(slow_w8, wr8)
 
 static u32 slow_code(u32 a)	/* written already, in RAM */
 {
+	unbias();
 	rewritten(at(ram_at(a)) - at(g.iwram));
+	rebias();
 	return 0;
 }
 
@@ -2619,7 +2725,7 @@ static bool several(u32 pc)
 			return false;
 		}
 	} else {
-		op = fetch32(pc);
+		op = pc >> 24 == 3 ? *(u32 *)(g.iwram + (pc & 0x7ffc)) : fetch32(pc);
 		if ((op & 0x0e400000) != 0x08000000)
 			return false;
 		load = op >> 20 & 1;
@@ -2641,6 +2747,21 @@ static bool several(u32 pc)
 			if (list & 1)
 				v[k++] = g.r[r];
 		vram_words(off, v, n);
+		if (wback)
+			g.r[rn] = end;
+		return true;
+	}
+	off = a >> 24 == 3 ? a & 0x7ffc : a >> 24 == 2 ? 0x8000 + (a & 0x3fffc) : ~0u;
+	if (!load && off != ~0u && !(list >> 15) && !(wback && (list >> rn & 1)) &&	/* over code, as overlays are */
+	    off + 4 * n <= (off < 0x8000 ? 0x8000 : 0x48000)) {
+		u32 *to = (u32 *)(g.iwram + off);
+
+		for (u32 r = 0; list; r++, list >>= 1)
+			if (list & 1)
+				*to++ = g.r[r];
+		unbias();
+		rewritten_run(off >> 2, n);
+		rebias();
 		if (wback)
 			g.r[rn] = end;
 		return true;
@@ -2766,6 +2887,203 @@ static void lookup_page(u16 **bad)
 	E(LDLX(2, 2));
 	E(TST(2, 2));
 	*bad = hole(BT);
+}
+
+/* The ROM from its start, as far as it is in one piece and there are no holes to ask C about */
+static u32 rom_run(void)
+{
+	u32 n = 0;
+
+	if (rom.paged || !rom.page[0])
+		return 0;
+	while (n < rom.size >> 15 && rom.page[n] == rom.page[0] + (n << 15))
+		n++;
+	return n >> 5 << 20;
+}
+
+/* On to the full routine if the address was somewhere else */
+static void elsewhere(u16 *odd, u16 *other, int fn)
+{
+	if (odd)
+		here(odd);
+	here(other);
+	E(BRA);
+	point(out - 1, (u16 *)(uintptr_t)rt[fn], false);
+	E(NOP);
+}
+
+/* Where this frame has changed something already there is nothing more to note: r3 to offset r2, and out.
+ * bytes < 0: the last 32 KB, which are there twice. Goes on if it is the first change, with r1 as it was */
+static void near_vram(int bytes)
+{
+	u16 *first;
+
+	E(MOV(2, 0));
+	E(SHLR2(0));
+	E(SHLR2(0));
+	E(SHLR(0));
+	E(SHLL2(0));
+	lit(at(g.vram_stamp), 1);
+	E(LDLX(1, 1));
+	lit(at(&video_time), 0);
+	E(LDL(0, 0));
+	E(CMPEQ(0, 1));
+	first = hole(BF);
+	lit(at(g.vram), 0);
+	if (bytes < 0) {
+		E(bytes == -4 ? STLX(3, 2) : STWX(3, 2));
+		lit(at(g.vram_again) - 0x10000, 0);
+	}
+	E(RTS);
+	E(bytes == 4 || bytes == -4 ? STLX(3, 2) : STWX(3, 2));
+	here(first);
+	lit(0x06000000, 1);
+	E(ADD(2, 1));
+	if (bytes > 0) {
+		E(BRA);
+		point(out - 1, (u16 *)(uintptr_t)rt[bytes == 4 ? RT_W32 : RT_W16], false);
+		E(NOP);
+	}
+}
+
+/* Memory again, as above, for addresses expected in one place */
+static void near_runtime(const u16 *slow)
+{
+	const struct { u32 base, size, host, map; } areas[AREAS] = {
+		[EWRAM] = { 0x02000000, sizeof(g.ewram), at(g.ewram), at(g.code_map) + (sizeof(g.iwram) >> 7) },
+		[IWRAM] = { 0x03000000, sizeof(g.iwram), at(g.iwram), at(g.code_map) },
+		[ROM] = { 0x08000000, rom_run(), at(rom.page[0]), 0 },
+		[VRAM] = { 0x06000000, 0x10000, at(g.vram), 0 },
+	};
+
+	memset(rt + RT_NEAR, 0, (RT_NEAR_END - RT_NEAR) * 4);
+	for (int k = 0; k < 7; k++) {
+		bool store = k >= 4;
+		int bytes = store ? 4 >> (k - 4) : k == 0 ? 4 : k == 2 ? 1 : 2;
+
+		for (int w = 0; w < AREAS; w++) {
+			u16 *odd = NULL, *other, *code;
+
+			if (!areas[w].size || (store && (w == ROM || (w == VRAM && bytes == 1))))
+				continue;
+			rt_entry(RT_NEAR + k * AREAS + w);
+			if (bytes > 1) {
+				E(MOV(1, 0));
+				E(TSTI(bytes - 1));
+				odd = hole(BF);
+			}
+			lit(-areas[w].base, 2);
+			E(ADD(1, 2));
+			lit(w == VRAM && !store ? sizeof(g.vram) : areas[w].size, 0);
+			E(CMPHS(0, 2));
+			other = hole(BT);
+			if (!store) {
+				lit(areas[w].host, 0);
+				if (bytes == 4) {
+					E(RTS);
+					E(LDLX(2, 0));
+				} else {
+					E(bytes == 1 ? LDBX(2, 0) : LDWX(2, 0));
+					E(RTS);
+					E(k == 2 ? EXTUB(0, 0) : k == 1 ? EXTUW(0, 0) : NOP);
+				}
+				elsewhere(odd, other, RT_R32 + k);
+				continue;
+			}
+			if (w == VRAM) {
+				near_vram(bytes);
+				here(other);	/* the second screen of a bitmap game goes on into sprite memory */
+				lit(0x18000, 0);
+				E(CMPHS(0, 2));
+				other = hole(BT);
+				near_vram(-bytes);
+				elsewhere(odd, other, RT_R32 + k);
+				continue;
+			}
+			lit(areas[w].host, 0);
+			E(bytes == 4 ? STLX(3, 2) : bytes == 2 ? STWX(3, 2) : STBX(3, 2));
+			E(SHLR2(2));
+			E(SHLR2(2));
+			E(SHLR2(2));
+			E(SHLR(2));
+			lit(areas[w].map, 0);
+			E(LDBX(2, 0));
+			E(TST(0, 0));
+			code = hole(BF);
+			E(RTS);
+			E(NOP);
+			here(code);
+			lit(at(slow_code), 2);
+			E(BRA);
+			point(out - 1, slow, false);
+			E(NOP);
+			elsewhere(odd, other, RT_R32 + k);
+		}
+		rt_flush();
+	}
+}
+
+/* Several words to the screen of a bitmap mode, r3 bytes from address r1. They are taken to change
+ * it: it is being drawn. Tiles are often sent again as they were, so those are left to C, which
+ * looks. *not is where it isn't plain memory, and becomes where it isn't this either */
+static void range_vram(u16 **not)
+{
+	u16 *tiles, *past, *loop;
+
+	here(*not);
+	E(TST(0, 0));		/* the region's mask */
+	*not = hole(BT);
+	lit(at(&IO(DISPCNT)), 2);
+	E(LDW(2, 0));
+	E(ANDI(7));
+	E(MOVI(3, 2));
+	E(CMPHS(2, 0));
+	tiles = hole(BF);
+	lit(-0x06000000, 2);
+	E(ADD(2, 1));
+	E(ADD(1, 3));
+	E(ADDI(-1, 3));
+	E(MOV(3, 0));
+	E(SHLR16(0));
+	E(TST(0, 0));		/* above 64 KB some of it is there twice */
+	past = hole(BF);
+	E(STLM(1, R_HOST));
+	E(STLM(4, R_HOST));
+	lit(at(&video_time), 2);
+	E(LDL(2, 2));
+	for (int n = 1; n < 4; n += 2) {
+		E(SHLR2(n));
+		E(SHLR2(n));
+		E(SHLR(n));
+	}
+	lit(at(g.vram_block), 4);
+	for (int n = 1; n < 4; n += 2) {
+		E(MOV(n, 0));
+		E(SHLR2(0));
+		E(SHLR2(0));
+		E(SHLR2(0));
+		E(SHLL2(0));
+		E(STLX(2, 4));
+	}
+	lit(at(g.vram_stamp), 4);
+	E(SHLL2(1));
+	E(SHLL2(3));
+	E(ADD(4, 1));
+	E(ADD(4, 3));
+	loop = out;
+	E(STL(2, 1));
+	E(ADDI(4, 1));
+	E(CMPHI(3, 1));
+	E(BF);
+	point(out - 1, loop, true);
+	E(LDLP(R_HOST, 4));
+	E(LDLP(R_HOST, 1));
+	lit(at(g.vram), 0);
+	E(ADD(0, 1));
+	E(RTS);
+	E(SETT);
+	here(tiles);
+	here(past);
 }
 
 static void make_runtime(void)
@@ -3011,6 +3329,8 @@ static void make_runtime(void)
 	}
 	rt_flush();
 
+	near_runtime(slow);
+
 	/* r3 bytes from address r1: T and the real address in r1 if it is all plain memory */
 	for (int w = 0; w < 2; w++) {
 		rt_entry(w ? RT_RANGEW : RT_RANGER);
@@ -3046,6 +3366,7 @@ static void make_runtime(void)
 			E(OR(3, 2));
 			E(RTS);
 			E(TST(2, 2));
+			range_vram(&from[2]);
 		} else {
 			E(RTS);
 			E(SETT);
@@ -3116,6 +3437,20 @@ static void make_runtime(void)
 	E(NOP);
 	E(LDLD(AT_SP, R_G, 12));
 	E(LDSPRP(R_HOST));
+	E(RTS);
+	E(NOP);
+
+	/* Drops the lines of the instruction cache listed at r4, r5 of them. Runs uncached */
+	while (at(out) & 3)
+		E(NOP);
+	forget = out;
+	E(MOVI(0, 1));
+	E(LDLP(4, 0));
+	E(0x4510);		/* dt r5 */
+	E(0x8ffc);		/* bf/s, to the load */
+	E(STL(1, 0));
+	for (int n = 0; n < 8; n++)	/* before cached code runs again */
+		E(NOP);
 	E(RTS);
 	E(NOP);
 
@@ -3288,13 +3623,18 @@ void jit_start(void)
 	reset();
 	jit_counts.bytes = at(out) - at(jit_arena);
 	code_written = rewritten;
+	video_lazy = true;
 	find_pc = locate;
 	cpu_exec = jit_run;
 }
 
 const char *const jit_entry_names[] = {
 	"", "", "rt_link", "rt_exit", "rt_dispatch", "rt_step", "rt_stepx", "rt_r32", "rt_r16", "rt_r8", "rt_r16s",
-	"rt_w32", "rt_w16", "rt_w8", "rt_ranger", "rt_rangew", "rt_stale", "rt_mode", "rt_psr", "rt_swi", NULL
+	"rt_w32", "rt_w16", "rt_w8", "rt_ranger", "rt_rangew", "rt_stale", "rt_mode", "rt_psr", "rt_swi",
+	"r32_ewram", "r32_iwram", "r32_rom", "r32_vram", "r16_ewram", "r16_iwram", "r16_rom", "r16_vram",
+	"r8_ewram", "r8_iwram", "r8_rom", "r8_vram", "r16s_ewram", "r16s_iwram", "r16s_rom", "r16s_vram",
+	"w32_ewram", "w32_iwram", "", "w32_vram", "w16_ewram", "w16_iwram", "", "w16_vram",
+	"w8_ewram", "w8_iwram", "", "", NULL
 };
 u32 jit_entry(int i) { return rt[i]; }
 u32 jit_blocks(void) { return at(first_block); }

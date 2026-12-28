@@ -13,7 +13,7 @@ syms += [(int(a, 16) & M, n) for n, a in re.findall(r'prof: entry (\S+) ([0-9a-f
 syms.sort()
 addrs = [a for a, _ in syms]
 hits = collections.Counter()
-for line in re.findall(r'^prof: ((?:8c[0-9a-f]{6} \d+ ?)+)', text, re.M):
+for line in re.findall(r'^prof: ((?:[8a]c[0-9a-f]{6} \d+ ?)+)', text, re.M):
     f = line.split()
     for a, n in zip(f[::2], f[1::2]):
         # A 32-byte line can span symbols: name the last one starting in it

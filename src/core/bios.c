@@ -339,6 +339,7 @@ static void register_ram_reset(u32 what)
 {
 	static const u16 set[] = { BG2PA, BG2PA + 6, BG3PA, BG3PA + 6 };
 
+	video_sync();
 	IO(DISPCNT) = 0x80;
 	if (what & 0x01)
 		memset(g.ewram, 0, sizeof(g.ewram));
@@ -378,6 +379,8 @@ static void register_ram_reset(u32 what)
 		io_write(IME, 0, 0xffff);
 		io_write(WAITCNT, 0, 0xffff);
 	}
+	video_plan();
+	poke();
 }
 
 /* Sleeps until the game's handler has flagged one of the interrupts. Meanwhile the SWI stays

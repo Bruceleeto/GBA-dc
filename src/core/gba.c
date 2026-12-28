@@ -37,6 +37,8 @@ static void latch_bg_ref(void)
 		}
 }
 
+static bool in_event;
+
 static void video_event(void)
 {
 	u16 *st = &IO(DISPSTAT), *vc = &IO(VCOUNT);
@@ -45,6 +47,7 @@ static void video_event(void)
 		g.in_hblank = 1;
 		g.video_at += LINE - HBLANK_AT;
 		*st |= 2;
+		in_event = true;
 		if (*vc < 160) {
 			video_out(*vc);
 			for (int i = 0; i < 2; i++) {
@@ -56,6 +59,7 @@ static void video_event(void)
 			irq_raise(IRQ_HBLANK);
 		if (*vc < 160)
 			dma_trigger(2);
+		in_event = false;
 		return;
 	}
 	g.in_hblank = 0;
@@ -70,40 +74,66 @@ static void video_event(void)
 		latch_bg_ref();
 		if (*st & 8)
 			irq_raise(IRQ_VBLANK);
+		in_event = true;
 		dma_trigger(1);
+		in_event = false;
 	} else if (*vc == LINES - 1) {
 		*st &= ~1;
 	}
 	vcount_check();
 }
 
-/* Most line starts and hblanks change nothing but DISPSTAT and VCOUNT. Those are caught up with
- * later, all at once, and only the others are events: drawing a line, vblank, and interrupts. */
+/* Most line starts and hblanks change nothing but DISPSTAT and VCOUNT, or note how a line looks.
+ * Those are caught up with later, all at once, and only the others are events: vblank, the last
+ * line, which may draw the frame, and interrupts. Going out to C at every line costs the game
+ * its place in the instruction cache. */
+static bool minor(u32 vc, bool in, u16 st, bool quiet)
+{
+	if (!in)
+		return !(st & 0x10) && (vc >= 160 || (quiet && vc != 159));
+	if (++vc == LINES)
+		vc = 0;
+	return vc != 160 && !((st & 0x20) && vc == st >> 8);
+}
+
+bool video_lazy;
+
+void video_sync(void)
+{
+	bool passed = false, quiet;
+
+	if (in_event || (s32)(now() - g.video_at) < 0)
+		return;
+	quiet = hdma_quiet();
+	while ((s32)(now() - g.video_at) >= 0 && minor(IO(VCOUNT), g.in_hblank, IO(DISPSTAT), quiet)) {
+		passed |= g.video_at == g.video_wake;
+		video_event();
+	}
+	if (passed)
+		video_plan();
+}
+
 void video_plan(void)
 {
 	u32 at = g.video_at, vc = IO(VCOUNT);
 	u16 st = IO(DISPSTAT);
-	bool in = g.in_hblank;
+	bool in = g.in_hblank, quiet = hdma_quiet();
 
-	for (;; in = !in) {
-		if (!in) {
-			if (vc < 160 || (st & 0x10))
-				break;
-			at += LINE - HBLANK_AT;
-		} else {
-			if (++vc == LINES)
-				vc = 0;
-			if (vc == 160 || ((st & 0x20) && vc == st >> 8))
-				break;
-			at += HBLANK_AT;
-		}
+	for (; minor(vc, in, st, quiet) && (video_lazy || in || vc >= 160); in = !in) {
+		if (in && ++vc == LINES)
+			vc = 0;
+		at += in ? HBLANK_AT : LINE - HBLANK_AT;
 	}
 	g.video_wake = at;
+	if (video_lazy)
+		hdma_watch();
 }
 
 /* Someone may be waiting for a change, so make the next one an event */
 void video_look(void)
 {
+	if (in_event)
+		return;
 	while (g.video_at != g.video_wake && (s32)(now() - g.video_at) >= 0)
 		video_event();
 	if (g.video_at != g.video_wake) {
