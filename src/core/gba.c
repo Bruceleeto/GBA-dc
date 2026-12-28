@@ -19,7 +19,7 @@ static void vcount_check(void)
 	u16 *st = &IO(DISPSTAT);
 
 	if (IO(VCOUNT) == *st >> 8) {
-		if (!(*st & 4) && (*st & 0x20))
+		if (*st & 0x20)		/* even if the line before matched too: F-Zero asks for 32, then 33 */
 			irq_raise(IRQ_VCOUNT);
 		*st |= 4;
 	} else {

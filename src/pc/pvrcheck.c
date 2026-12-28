@@ -44,6 +44,8 @@ void check_start(void)
 int check_shot(const char *path, const char *prefix)
 {
 	static struct line lines[160];
+	static u16 backs[160];
+	bool have_backs;
 	FILE *f = fopen(path, "rb");
 	char out[512];
 
@@ -52,6 +54,7 @@ int check_shot(const char *path, const char *prefix)
 		fprintf(stderr, "can't read %s\n", path);
 		return 1;
 	}
+	have_backs = fread(backs, sizeof(backs), 1, f);	/* older shots don't */
 	fclose(f);
 	for (u32 i = 0; i < sizeof(g.vram); i += 32)
 		vram_touch(i);
@@ -62,6 +65,8 @@ int check_shot(const char *path, const char *prefix)
 			memcpy(g.io, lines[y].io, sizeof(lines[y].io));
 			memcpy(g.bg_ref, lines[y].ref, sizeof(g.bg_ref));
 			g.io[VCOUNT >> 1] = y;
+			if (have_backs)
+				g.pal[0] = backs[y];
 			both(y);
 		}
 	snprintf(out, sizeof(out), "%s-pvr.ppm", prefix);

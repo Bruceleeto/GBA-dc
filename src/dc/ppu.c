@@ -8,6 +8,8 @@
  *    or a quad per line where rotation/scaling changes line by line.
  *  - Priority is depth. Colour 0 is dropped by the punch-through list's alpha test.
  *  - Blended layers go in the translucent list, back to front: colour x EVA + screen x EVB.
+ *  - A window made of sprites: their shapes go in front of everything, in the colour behind it all, and leave
+ *    their depth. What shows inside follows in the translucent list, only where the depth is exactly that.
  *
  * The GBA's 240x160 are drawn into a texture (screen) and that goes on the TV as one quad, any
  * size: layers cost the same however big the picture is.
@@ -44,9 +46,10 @@ void (*pvr_over)(bool translucent);
 
 #define L(y, reg) (lines[y].io[(reg) >> 1])
 static struct line lines[160];
+static u16 backs[160];	/* palette entry 0, behind it all: games draw skies by changing it line by line */
 
 /* What differs from the line above. BG n: CH_BG << n, and CH_AFF << (n - 2) */
-enum { CH_DISP = 1, CH_WIN = 2, CH_BLEND = 4, CH_BG = 8, CH_AFF = 0x80 };
+enum { CH_DISP = 1, CH_WIN = 2, CH_BLEND = 4, CH_BG = 8, CH_AFF = 0x80, CH_BACK = 0x200 };
 static u16 changed[160];
 
 unsigned pvr_missing;
@@ -73,6 +76,8 @@ static void find_changes(void)
 
 		if (differ(y, DISPCNT, 2))
 			c |= CH_DISP;
+		if (backs[y] != backs[y - 1])
+			c |= CH_BACK;
 		if (differ(y, WIN0H, 12))
 			c |= CH_WIN;
 		for (int i = 0; i < 2; i++)
@@ -102,7 +107,10 @@ static unsigned band_end(unsigned y, u16 mask)
 	return y;
 }
 
-struct span { u8 x0, x1, show; };	/* show: as WININ, bits 0-3 BGs, 4 sprites, 5 effects */
+struct span { u8 x0, x1, show, out; };	/* show: as WININ, bits 0-3 BGs, 4 sprites, 5 effects. out: of windows 0 and 1 */
+
+/* 0 punch-through, 1 translucent, 2 inside the sprites' window, 3 that window's shape */
+static int pass;
 
 static unsigned find_spans(unsigned y, struct span *s)
 {
@@ -110,8 +118,10 @@ static unsigned find_spans(unsigned y, struct span *s)
 	u8 cut[6] = { 0, 240 };
 	unsigned cuts = 2, n = 0;
 
+	if (pass >= 2 && !(disp & 0x8000))
+		return 0;
 	if (!(disp & 0xe000)) {
-		*s = (struct span){ 0, 240, 0x3f };
+		*s = (struct span){ 0, 240, 0x3f, true };
 		return 1;
 	}
 	for (int i = 0; i < 2; i++) {
@@ -128,18 +138,21 @@ static unsigned find_spans(unsigned y, struct span *s)
 		}
 	}
 	for (unsigned c = 0; c + 1 < cuts; c++) {
-		u8 show = L(y, WINOUT) & 0x3f;
+		u8 show = L(y, WINOUT) >> (pass >= 2 ? 8 : 0) & 0x3f;
+		bool out = true;
 
 		if (cut[c] == cut[c + 1])
 			continue;
 		for (int i = 1; i >= 0; i--)
 			if (disp >> (13 + i) & 1 && in_range(y, L(y, WIN0V + i * 2)) &&
 			    in_range(cut[c], L(y, WIN0H + i * 2)))
-				show = L(y, WININ) >> 8 * i & 0x3f;
-		if (n && s[n - 1].show == show)
+				show = L(y, WININ) >> 8 * i & 0x3f, out = false;
+		if (pass >= 2 && !out)
+			continue;
+		if (n && s[n - 1].show == show && s[n - 1].out == out && s[n - 1].x1 == cut[c])
 			s[n - 1].x1 = cut[c + 1];
 		else
-			s[n++] = (struct span){ cut[c], cut[c + 1], show };
+			s[n++] = (struct span){ cut[c], cut[c + 1], show, out };
 	}
 	return n;
 }
@@ -264,18 +277,19 @@ struct layer {
 	u32 synced;		/* video_time when it was last right; 0: never */
 	u32 used;
 	u16 w, h;		/* pixels */
-	pvr_poly_hdr_t hdr[2];	/* punch-through, translucent */
+	pvr_poly_hdr_t hdr[4];	/* punch-through, translucent, and in the sprites' window: solid, blended */
 };
 #define BIG 2
 static struct layer pool[8];
 static pvr_ptr_t sheet4, sheet8[2];	/* 256-colour sprites may start halfway into a tile: the second is for those */
 static u32 synced4, synced8[2];
-static pvr_poly_hdr_t obj_hdr[18][2];	/* by palette; 16, 17: 256 colours */
+static pvr_poly_hdr_t obj_hdr[18][4];	/* by palette; 16, 17: 256 colours */
 static pvr_poly_hdr_t flat_hdr;
 
 static void make_hdr(pvr_poly_hdr_t *h, pvr_ptr_t tex, u32 fmt, u32 w, u32 hh)
 {
-	for (int tr = 0; tr < 2; tr++) {
+	for (int i = 0; i < 4; i++) {
+		bool tr = i > 0;
 		pvr_poly_cxt_t c;
 
 		pvr_poly_cxt_txr(&c, tr ? PVR_LIST_TR_POLY : PVR_LIST_PT_POLY, fmt, w, hh, tex, PVR_FILTER_NONE);
@@ -287,10 +301,10 @@ static void make_hdr(pvr_poly_hdr_t *h, pvr_ptr_t tex, u32 fmt, u32 w, u32 hh)
 		c.txr.alpha = PVR_TXRALPHA_ENABLE;
 		/* The PVR insists on these two for punch-through (System Architecture, TSP instruction word).
 		 * With ONE and ZERO, transparent texels came out black in some tiles, on hardware only. */
-		c.blend.src = tr ? PVR_BLEND_ONE : PVR_BLEND_SRCALPHA;
+		c.blend.src = i & 1 ? PVR_BLEND_ONE : PVR_BLEND_SRCALPHA;
 		c.blend.dst = PVR_BLEND_INVSRCALPHA;
-		c.depth.comparison = PVR_DEPTHCMP_GEQUAL;
-		pvr_poly_compile(&h[tr], &c);
+		c.depth.comparison = i < 2 ? PVR_DEPTHCMP_GEQUAL : PVR_DEPTHCMP_EQUAL;
+		pvr_poly_compile(&h[i], &c);
 	}
 }
 
@@ -558,7 +572,6 @@ struct look {
 	bool tr;
 };
 struct point { float x, y, u, v; };
-static int pass;		/* 0 punch-through, 1 translucent */
 static const pvr_poly_hdr_t *last_hdr;
 
 static void send_hdr(const pvr_poly_hdr_t *h)
@@ -621,8 +634,9 @@ static struct look look_for(unsigned y, unsigned layer, bool effects, bool semi,
 	return (struct look){ 0xffffffff, 0, false };
 }
 
-static float bg_z(unsigned prio, unsigned n) { return 1 + (3 - prio) * 200 + 3 - n; }
-static float obj_z(unsigned prio, unsigned i) { return 11 + (3 - prio) * 200 + 127 - i; }
+#define WINDOW_Z 900.0f
+static float bg_z(unsigned prio, unsigned n) { return pass >= 2 ? WINDOW_Z : 1 + (3 - prio) * 200 + 3 - n; }
+static float obj_z(unsigned prio, unsigned i) { return pass >= 2 ? WINDOW_Z : 11 + (3 - prio) * 200 + 127 - i; }
 
 /* Layers that show on this line behind priority prio, layer n (sprites: n = -1) */
 static unsigned layers_under(unsigned y, unsigned prio, int n, u8 show)
@@ -737,7 +751,7 @@ static void draw_bg(unsigned n, unsigned only_prio)
 {
 	const u16 mask = CH_DISP | CH_WIN | CH_BLEND | CH_BG << n;
 
-	if (!((pass ? bg_blends : bg_prios)[n] >> only_prio & 1))
+	if (!((pass == 1 ? bg_blends : bg_prios)[n] >> only_prio & 1))
 		return;
 
 	for (unsigned y = 0, end; y < 160; y = end) {
@@ -757,11 +771,11 @@ static void draw_bg(unsigned n, unsigned only_prio)
 			k = look_for(y, n, s[i].show & 0x20, false, layers_under(y, prio, n, s[i].show));
 			if (k.tr)
 				bg_blends[n] |= 1 << prio;
-			if (k.tr != pass)
+			if (pass < 2 && k.tr != pass)
 				continue;
 			if (!l && !(l = layer_get(y, n, kind)))
 				break;
-			send_hdr(&l->hdr[pass]);
+			send_hdr(&l->hdr[pass < 2 ? pass : 2 + k.tr]);
 			if (kind == TEXT)
 				draw_text(l, n, y, end, bg_z(prio, n), &s[i], &k);
 			else
@@ -790,25 +804,25 @@ static void find_regions(void)
 		struct span s[5];
 		unsigned spans;
 
-		end = band_end(y, CH_DISP | CH_WIN | CH_BLEND);
+		end = band_end(y, CH_DISP | CH_WIN | CH_BLEND | (pass == 3 ? CH_BACK : 0));
 		if ((L(y, DISPCNT) & 0x1080) != 0x1000)
 			continue;
 		spans = find_spans(y, s);
 		for (unsigned i = 0; i < spans; i++)
-			if (s[i].show & 0x10)
+			if (s[i].show & 0x10 || pass == 3)
 				regions[nregions++] = (struct region){ s[i].x0, y, s[i].x1, end, y, s[i].show };
 	}
 }
 
-/* Cut a convex polygon along x or y (at: 0 or 1) = edge, keeping the side where sign * p >= sign * edge */
+/* Cut a convex polygon along x, y, u or v (at: 0 to 3) = edge, keeping the side where sign * p >= sign * edge */
 static unsigned cut(struct point *p, unsigned n, int at, float edge, float sign)
 {
-	struct point out[12];
+	struct point out[16];
 	unsigned m = 0;
 
 	for (unsigned i = 0; i < n; i++) {
 		const struct point *a = &p[i], *b = &p[i + 1 == n ? 0 : i + 1];
-		float da = ((at ? a->y : a->x) - edge) * sign, db = ((at ? b->y : b->x) - edge) * sign;
+		float da = ((&a->x)[at] - edge) * sign, db = ((&b->x)[at] - edge) * sign;
 
 		if (da >= 0)
 			out[m++] = *a;
@@ -829,6 +843,7 @@ struct sprite {
 	bool affine;
 	u16 a1;
 	float inv[4];		/* screen from texture */
+	bool flat;		/* no such thing, all of it is on a line of the texture: inv is texture from screen */
 	float edge;		/* as nudge() and EDGE do for backgrounds */
 };
 
@@ -836,7 +851,7 @@ struct sprite {
 static void draw_piece(const struct sprite *s, s32 px, s32 py, s32 w, s32 h, s32 u, s32 v, float iu, float iv,
 		       const struct region *r, const struct look *k)
 {
-	struct point p[12];
+	struct point p[16];
 	unsigned n = 4;
 	bool whole = nregions == 1 && r->y1 - r->y0 == 160 && r->x1 - r->x0 == 240;
 
@@ -868,7 +883,24 @@ static void draw_piece(const struct sprite *s, s32 px, s32 py, s32 w, s32 h, s32
 		quad(x0, y0, x1, y1, u0, v0, u1, v1, s->z, k);
 		return;
 	}
-	for (unsigned i = 0; i < 4; i++) {
+	for (unsigned i = 0; i < 4 && s->flat; i++) {
+		s32 cx = i == 1 || i == 2 ? s->bw : 0, cy = i >= 2 ? s->bh : 0;
+		float dx = cx - s->bw / 2 - 0.5f, dy = cy - s->bh / 2 - 0.5f;
+
+		p[i] = (struct point){ s->x + cx, s->y + cy, s->w / 2 + s->edge - px + s->inv[0] * dx + s->inv[1] * dy,
+				       s->h / 2 + s->edge - py + s->inv[2] * dx + s->inv[3] * dy };
+	}
+	if (s->flat) {
+		n = cut(p, n, 2, 0, 1);
+		n = cut(p, n, 2, w, -1);
+		n = cut(p, n, 3, 0, 1);
+		n = cut(p, n, 3, h, -1);
+		for (unsigned i = 0; i < n; i++) {
+			p[i].u = (u + p[i].u) * iu;
+			p[i].v = (v + p[i].v) * iv;
+		}
+	}
+	for (unsigned i = 0; i < 4 && !s->flat; i++) {
 		s32 cx = i == 1 || i == 2 ? w : 0, cy = i >= 2 ? h : 0;
 		float tx = px + cx - s->w / 2 - s->edge, ty = py + cy - s->h / 2 - s->edge;
 
@@ -887,6 +919,9 @@ static void draw_piece(const struct sprite *s, s32 px, s32 py, s32 w, s32 h, s32
 		vertex(&p[i & 1 ? n - 1 - i / 2 : i / 2], s->z, k, i == n - 1);
 }
 
+static u32 rgb(u32 c);
+static u32 faded(u32 c, const struct look *k);
+
 static void draw_sprite(unsigned i)
 {
 	static const u8 sizes[3][4][2] = {
@@ -901,10 +936,8 @@ static void draw_sprite(unsigned i)
 
 	if ((!s.affine && a0 & 0x200) || a0 >> 14 == 3 || kind == 3)
 		return;
-	if (kind == 2) {
-		pvr_missing |= PVR_MISS_OBJ_WINDOW;
+	if ((kind == 2) != (pass == 3))
 		return;
-	}
 	s.w = s.bw = sizes[a0 >> 14][a1 >> 14][0];
 	s.h = s.bh = sizes[a0 >> 14][a1 >> 14][1];
 	if (s.affine && a0 & 0x200) {
@@ -923,13 +956,16 @@ static void draw_sprite(unsigned i)
 		const u16 *q = &g.oam[(a1 >> 9 & 31) * 16 + 3];
 		float a = (s16)q[0], b = (s16)q[4], c = (s16)q[8], d = (s16)q[12], det = a * d - b * c;
 
-		if (det == 0)
-			return;
-		det = 256 / det;
-		s.inv[0] = d * det;
-		s.inv[1] = -b * det;
-		s.inv[2] = -c * det;
-		s.inv[3] = a * det;
+		s.flat = det == 0;
+		if (s.flat) {
+			s.inv[0] = a / 256, s.inv[1] = b / 256, s.inv[2] = c / 256, s.inv[3] = d / 256;
+		} else {
+			det = 256 / det;
+			s.inv[0] = d * det;
+			s.inv[1] = -b * det;
+			s.inv[2] = -c * det;
+			s.inv[3] = a * det;
+		}
 		s.edge = !b && !c && fabsf(a) == 256 && fabsf(d) == 256 ? 0.5f : 0.02f;
 	}
 
@@ -947,9 +983,13 @@ static void draw_sprite(unsigned i)
 			continue;
 		k = look_for(r->y, 4, r->show & 0x20, kind == 1, layers_under(r->y, prio, -1, r->show));
 		obj_blends |= k.tr;
-		if (k.tr != pass)
+		if (pass < 2 && k.tr != pass)
 			continue;
-		send_hdr(&obj_hdr[deep ? 16 + odd : a2 >> 12][pass]);
+		if (pass == 3) {
+			k = look_for(r->y, 5, r->show & 0x20, false, 0);
+			k = (struct look){ 0xff000000, faded(rgb(backs[r->y]), &k) & 0xffffff, false };
+		}
+		send_hdr(&obj_hdr[deep ? 16 + odd : a2 >> 12][pass == 3 ? 0 : pass == 2 ? 2 + k.tr : pass]);
 		if (stride == 32 && (first & 31) + wide <= 32 && (first >> 5) + (s.h >> 3) <= 32) {
 			draw_piece(&s, 0, 0, s.w, s.h, (first & 31) >> deep << 3, first >> 5 << 3, iu, iv, r, &k);
 			continue;
@@ -996,13 +1036,13 @@ static void draw_back(void)
 		unsigned spans = find_spans(y, s);
 		bool blank = L(y, DISPCNT) & 0x80;
 
-		end = band_end(y, CH_DISP | CH_WIN | CH_BLEND);
+		end = band_end(y, CH_DISP | CH_WIN | CH_BLEND | CH_BACK);
 		if (blank)
-			spans = 1, s[0] = (struct span){ 0, 240, 0 };
+			spans = 1, s[0] = (struct span){ 0, 240, 0, true };
 		for (unsigned i = 0; i < spans; i++) {
 			struct look k = look_for(y, 5, s[i].show & 0x20, false, 0);
 
-			k.argb = blank ? 0xffffffff : faded(rgb(g.pal[0]), &k);
+			k.argb = blank ? 0xffffffff : faded(rgb(backs[y]), &k);
 			k.oargb = 0;
 			quad(s[i].x0, y, s[i].x1, end, 0, 0, 0, 0, 0.5f, &k);
 		}
@@ -1015,15 +1055,43 @@ static void draw_layers(void)
 	for (int prio = 3; prio >= 0; prio--) {
 		for (int n = 3; n >= 0; n--)
 			draw_bg(n, prio);
-		if (nregions && obj_prios >> prio & 1 && (!pass || obj_blends))
+		if (nregions && obj_prios >> prio & 1 && (pass != 1 || obj_blends))
 			for (int i = 127; i >= 0; i--)
 				if ((g.oam[i * 4 + 2] >> 10 & 3) == prio)
 					draw_sprite(i);
 	}
 }
 
+/* A window made of sprites anywhere? */
+static bool has_window(void)
+{
+	bool on = false;
+
+	for (unsigned y = 0; y < 160 && !on; y = band_end(y, CH_DISP))
+		on = (L(y, DISPCNT) & 0x9080) == 0x9000;
+	for (int i = 0; i < 128 && on; i++)
+		if ((g.oam[i * 4] & 0xc00) == 0x800 && (g.oam[i * 4] & 0x300) != 0x200)
+			return true;
+	return false;
+}
+
+static void draw_window_shape(void)
+{
+	pass = 3;
+	find_regions();
+	for (int i = 127; i >= 0; i--)
+		draw_sprite(i);
+}
+
+static void draw_window_inside(void)
+{
+	pass = 2;
+	find_regions();
+	draw_layers();
+}
+
 /* Bring every texture up to date before the first list opens */
-static void sync_all(void)
+static void sync_all(bool sprites)
 {
 	bool four = false, eight = false, half = false;
 
@@ -1052,7 +1120,7 @@ static void sync_all(void)
 			obj_prios |= 1 << (g.oam[i * 4 + 2] >> 10 & 3);
 		}
 	}
-	sync_sheets(four && nregions, eight && nregions, half && nregions);
+	sync_sheets(four && sprites, eight && sprites, half && sprites);
 	sq_unlock();
 }
 
@@ -1129,10 +1197,13 @@ void pvr_show(bool game)
 
 static void draw_frame(void)
 {
+	bool window;
 	u64 t;
 
+	pass = 0;
 	find_changes();
 	find_regions();
+	window = has_window();
 	/* "Ready" is when the last scene, the one for the TV, starts being drawn. The one before, which reads the
 	 * textures and the palette, is done by then, and they can change. The next one into the texture
 	 * waits for the TV's by itself. */
@@ -1140,7 +1211,7 @@ static void draw_frame(void)
 	wait_ready();
 	note_times(t, timer_us_gettime64());
 	sync_palette();
-	sync_all();
+	sync_all(nregions || window);
 
 	PVR_SET(PVR_FB_CFG_2, PVR_GET(PVR_FB_CFG_2) & ~8);	/* no dithering */
 	pvr_scene_begin_rtt(screen, 240, 160, SCREEN_W);
@@ -1151,6 +1222,13 @@ static void draw_frame(void)
 	for (pass = 0; pass < 2; pass++) {
 		pvr_list_begin(pass ? PVR_LIST_TR_POLY : PVR_LIST_PT_POLY);
 		draw_layers();
+		if (window) {
+			int now = pass;
+
+			now ? draw_window_inside() : draw_window_shape();
+			pass = now;
+			find_regions();
+		}
 		pvr_list_finish();
 	}
 	pvr_scene_finish();
@@ -1166,6 +1244,7 @@ void pvr_line(unsigned y)
 		return;
 	memcpy(lines[y].io, g.io, sizeof(lines[y].io));
 	memcpy(lines[y].ref, g.bg_ref, sizeof(lines[y].ref));
+	backs[y] = g.pal[0];
 	if (y == 159)
 		draw_frame();
 }
@@ -1196,7 +1275,8 @@ int pvr_save(const char *path)
 	if (!f)
 		return -1;
 	ok = fwrite(lines, sizeof(lines), 1, f) && fwrite(g.vram, sizeof(g.vram), 1, f) &&
-	     fwrite(g.pal, sizeof(g.pal), 1, f) && fwrite(g.oam, sizeof(g.oam), 1, f);
+	     fwrite(g.pal, sizeof(g.pal), 1, f) && fwrite(g.oam, sizeof(g.oam), 1, f) &&
+	     fwrite(backs, sizeof(backs), 1, f);
 	return fclose(f) || !ok ? -1 : 0;
 }
 

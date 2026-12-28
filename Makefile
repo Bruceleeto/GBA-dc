@@ -31,7 +31,8 @@ $(BUILD)/gba.elf: $(OBJ)
 	$(KOS_CC) $(LDFLAGS) $(KOS_START) -o $@ $(OBJ) -lz $(KOS_LIBS)
 
 cdi: $(BUILD)/gba.elf previews
-	mkdcdisc -e $< -D disc -n GBA-dc -N -o $(BUILD)/gba-dc.cdi
+	mkdir -p $(BUILD)/tmp	# it copies the games first: /tmp may be too small
+	TMPDIR=$(abspath $(BUILD))/tmp mkdcdisc -e $< -D disc -n GBA-dc -N -o $(BUILD)/gba-dc.cdi
 
 $(BUILD)/%.o: %.c Makefile
 	@mkdir -p $(@D)

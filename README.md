@@ -73,7 +73,7 @@ The top of the `Makefile` lists the rest, such as the test programs for the PC.
 
 To [KallistiOS](https://github.com/KallistiOS/KallistiOS),
 [GBATEK](https://problemkaputt.de/gbatek.htm), the [mGBA test suite](https://github.com/mgba-emu/suite) and
-[krom's demos](https://github.com/PeterLemon/GBA), and to bleemcast! and gpSP for ideas.
+[krom's demos](https://github.com/PeterLemon/GBA), and to gpSP for ideas.
 
 ## Licence
 
